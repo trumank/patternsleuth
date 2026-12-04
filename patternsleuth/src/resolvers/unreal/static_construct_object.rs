@@ -394,6 +394,37 @@ impl_resolver_singleton!(PEImage, StaticConstructObjectInternalString, |ctx| asy
         }
     }
 
+    // phase 3: builds with hot/cold function splitting, where the "NewObject with empty name"
+    // string is only referenced from a cold fragment of an unrelated helper and the phases
+    // above find no caller. Look for the ClassFlags test (CLASS_Native | CLASS_Intrinsic)
+    // directly, map each hit to its root function (chained unwind info) and keep the
+    // candidate with the most direct calls.
+    if counts.is_empty() {
+        let hits = join_all(
+            [
+                "f7 ?? ?? ?? ?? ?? 80 00 00 10", // test dword ptr [reg+disp32], 0x10000080
+                "f7 ?? ?? 80 00 00 10",          // test dword ptr [reg+disp8], 0x10000080
+            ]
+            .map(|p| ctx.scan(Pattern::new(p).unwrap())),
+        )
+        .await
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        let roots = util::root_functions(ctx, &hits)?
+            .into_iter()
+            .collect::<HashSet<_>>();
+        for f in roots {
+            if check_is_static_construct(ctx.image(), f)? {
+                let calls = ctx
+                    .scan(Pattern::new(format!("e8 X0x{f:x}")).unwrap())
+                    .await
+                    .len();
+                counts.insert(f, calls);
+            }
+        }
+    }
+
     let Some((addr, _)) = counts.into_iter().max_by_key(|(_, n)| *n) else {
         bail_out!("could not find StaticConstructObject_Internal call");
     };

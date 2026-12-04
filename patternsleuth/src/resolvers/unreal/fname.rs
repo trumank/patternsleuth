@@ -177,6 +177,11 @@ impl_resolver_singleton!(PEImage, FNameCtorWchar, |ctx| async {
                     "41 b8 01 00 00 00 48 8d 15 X0x{s:x} 48 8d 0d ?? ?? ?? ?? e9 | ?? ?? ?? ??"
                 ),
             ),
+            // tail call into a constructor specialised for FNAME_Add (no EFindName argument)
+            (
+                Tag::Direct,
+                format!("48 8d 15 X0x{s:x} 48 8d 0d ?? ?? ?? ?? e9 | ?? ?? ?? ??"),
+            ),
         ]
         .into_iter()
         .map(|(t, p)| ctx.scan_tagged2(t, Pattern::new(p).unwrap()))
