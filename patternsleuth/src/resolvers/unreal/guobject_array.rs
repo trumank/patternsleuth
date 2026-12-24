@@ -188,11 +188,17 @@ impl_resolver_singleton!(PEImage, GUObjectArrayMethods, |ctx| async {
     )?))
 });
 impl_resolver_singleton!(ElfImage, GUObjectArrayMethods, |ctx| async {
-    let strings = util::string_pattern(
-        ctx,
+    // 4.8 to 4.10 only have the second string
+    let messages = [
         "Unable to add more objects to disregard for GC pool (Max: %d)\0",
-    )
-    .await;
+        "Unexpected concurency while adding new object\0",
+    ];
+    let mut strings = util::tchar_strings(ctx, messages).await;
+    strings.extend(
+        join_all(messages.map(|s| ctx.scan(util::utf8_pattern(s))))
+            .await
+            .concat(),
+    );
     let refs = util::scan_xrefs(ctx, &strings).await;
     let mut fns = util::root_functions(ctx, &refs)?;
     // the error can be up to two calls away from the method
@@ -266,9 +272,57 @@ impl_resolver_singleton!(PEImage, GUObjectArrayInit, |ctx| async {
     }
     Ok(Self(array))
 });
-impl_resolver_singleton!(ElfImage, GUObjectArrayInit, |_ctx| async {
-    bail_out!("ElfImage unimplemented");
+impl_resolver_singleton!(ElfImage, GUObjectArrayInit, |ctx| async {
+    // the key starts with `gc.` from 4.11 on, which other methods cover
+    let keys = util::tchar_strings(ctx, ["MaxObjectsNotConsideredByGC\0"]).await;
+    let refs = util::scan_xrefs(ctx, &keys).await;
+    Ok(Self(try_ensure_one(
+        refs.into_iter()
+            .map(|reference| elf_permanent_pool_array(ctx.image(), reference))
+            .flatten_ok(),
+    )?))
 });
+
+/// Address of the array that UObjectBaseInit passes the value to that it reads with the key at `reference`.
+#[cfg(feature = "image-elf")]
+fn elf_permanent_pool_array(img: &Image<'_>, reference: u64) -> Result<Option<u64>> {
+    let Some(f) = img.get_root_function(reference)? else {
+        return Ok(None);
+    };
+    //   lea rcx, [slot]
+    //   mov edx, Key
+    //   call FConfigCacheIni::GetInt
+    //   ...
+    //   mov esi, [slot]
+    //   mov edi, GUObjectArray
+    //   call FUObjectArray::AllocatePermanentObjectPool
+    let data = img.memory.range(f.range.clone())?;
+    let mut slot = None;
+    let mut has_value = false;
+    let mut this = None;
+    for inst in Decoder::with_ip(64, data, f.range.start, DecoderOptions::NONE).iter() {
+        let memory = (inst.memory_base(), inst.memory_displacement64());
+        let is_after = inst.ip() > reference;
+        match (inst.code(), inst.op0_register()) {
+            (Code::Lea_r64_m, Register::RCX) if !is_after => slot = Some(memory),
+            (Code::Mov_r32_rm32, Register::ESI) => {
+                has_value = is_after && inst.memory_base() != Register::None && slot == Some(memory)
+            }
+            (_, Register::ESI | Register::RSI) => has_value = false,
+            (Code::Mov_r32_imm32, Register::EDI) => this = Some(inst.immediate32() as u64),
+            (_, Register::EDI | Register::RDI) => this = None,
+            _ if inst.flow_control() == FlowControl::Call => {
+                if has_value && let Some(address) = this {
+                    return Ok(is_data(img, address)?.then_some(address));
+                }
+                has_value = false;
+                this = None;
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
 
 /// Value of a register or stack slot
 #[derive(Debug, Clone, Copy, PartialEq)]

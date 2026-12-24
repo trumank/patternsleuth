@@ -52,6 +52,35 @@ pub mod util {
     pub fn utf16_pattern(string: &str) -> Pattern {
         Pattern::from_bytes(utf16(string)).unwrap()
     }
+    pub fn utf32_pattern(string: &str) -> Pattern {
+        let data = string.chars().flat_map(|c| u32::from(c).to_le_bytes());
+        Pattern::from_bytes(data.collect()).unwrap()
+    }
+    pub fn is_elf(img: &Image<'_>) -> bool {
+        match img.image_type {
+            #[cfg(feature = "image-elf")]
+            crate::image::ImageType::ElfImage(_) => true,
+            #[cfg(feature = "image-pe")]
+            crate::image::ImageType::PEImage(_) => false,
+        }
+    }
+    /// Finds strings of `TCHAR`, which has 4 bytes on Linux up to 4.20 and 2 bytes everywhere else.
+    pub async fn tchar_strings(
+        ctx: &AsyncContext<'_>,
+        strings: impl IntoIterator<Item = &str>,
+    ) -> Vec<u64> {
+        let is_elf = is_elf(ctx.image());
+        join_all(strings.into_iter().flat_map(|s| {
+            [
+                Some(ctx.scan(utf16_pattern(s))),
+                is_elf.then(|| ctx.scan(utf32_pattern(s))),
+            ]
+            .into_iter()
+            .flatten()
+        }))
+        .await
+        .concat()
+    }
     pub async fn string_pattern(ctx: &AsyncContext<'_>, string: &str) -> Vec<u64> {
         join_all([utf16_pattern(string), utf8_pattern(string)].map(|p| ctx.scan(p)))
             .await

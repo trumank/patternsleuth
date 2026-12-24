@@ -1,12 +1,12 @@
-use std::fmt::Debug;
+use std::{collections::HashMap, fmt::Debug};
 
 use futures::{future::join_all, join};
-use iced_x86::{Code, OpKind, Register};
+use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
 use itertools::Itertools;
 use patternsleuth_scanner::Pattern;
 
 use crate::{
-    MemoryTrait,
+    Image, MemoryTrait,
     disassemble::{Control, disassemble},
     resolvers::{
         AsyncContext, Result, ensure_one, impl_resolver_singleton, try_ensure_one, unreal::util,
@@ -22,88 +22,6 @@ pub struct GMalloc(pub u64);
 impl_resolver_singleton!(collect, GMalloc);
 
 impl_resolver_singleton!(PEImage, GMalloc, |ctx| async {
-    use crate::Image;
-    use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic};
-    use std::collections::HashMap;
-
-    /// Returns the vtable offset of the function that is called on the object in rcx.
-    fn called_function(img: &Image<'_>, address: u64) -> Option<u32> {
-        let code = img.memory.range_from(address..).ok()?;
-        let code = &code[..code.len().min(96)];
-        let mut vtable = None;
-        let mut function = None;
-        let mut branches = vec![];
-
-        for inst in Decoder::with_ip(64, code, address, DecoderOptions::NONE)
-            .iter()
-            .take(16)
-        {
-            let to = inst.op0_register();
-            match inst.code() {
-                Code::Call_rm64 | Code::Jmp_rm64 => {
-                    let target = match inst.op0_kind() {
-                        OpKind::Memory if vtable == Some(inst.memory_base()) => {
-                            return Some(inst.memory_displacement32());
-                        }
-                        // Control flow guard calls the function in rax through a global.
-                        OpKind::Memory if inst.memory_base() == Register::RIP => Register::RAX,
-                        OpKind::Memory => return None,
-                        _ => to,
-                    };
-                    return function
-                        .filter(|(register, _)| *register == target)
-                        .map(|(_, offset)| offset);
-                }
-                Code::Mov_r64_rm64
-                    if vtable.is_none()
-                        && inst.memory_base() == Register::RCX
-                        && inst.memory_displacement32() == 0 =>
-                {
-                    vtable = Some(to);
-                }
-                Code::Mov_r64_rm64 if vtable == Some(inst.memory_base()) => {
-                    function = Some((to, inst.memory_displacement32()));
-                }
-                // Something else is in rcx now.
-                _ if vtable.is_none()
-                    && to.full_register() == Register::RCX
-                    && !matches!(inst.mnemonic(), Mnemonic::Cmp | Mnemonic::Test) =>
-                {
-                    return None;
-                }
-                _ => {}
-            }
-            match inst.flow_control() {
-                FlowControl::ConditionalBranch => branches.push(inst.near_branch_target()),
-                // The next instruction is only reached if an earlier branch goes there.
-                FlowControl::Return | FlowControl::UnconditionalBranch
-                    if branches.contains(&inst.next_ip()) => {}
-                FlowControl::Call
-                | FlowControl::Return
-                | FlowControl::Interrupt
-                | FlowControl::UnconditionalBranch => return None,
-                _ => {}
-            }
-        }
-        None
-    }
-
-    /// Checks that the functions called through a global are like the ones FMemory calls on GMalloc.
-    /// Their positions are not checked because games can add functions to FMalloc.
-    fn is_malloc(functions: &HashMap<u32, usize>) -> bool {
-        let count = |offset: &u32| functions.get(offset).copied().unwrap_or(0);
-        let total = functions.values().sum::<usize>();
-
-        // FMemory calls Malloc, Realloc, Free and several others.
-        // The wrong globals that the scans find have 4 at most.
-        functions.len() > 4
-            // The first two functions are the destructor and Exec, which are hardly ever called on GMalloc.
-            // The console manager is called in similar places, but its first two functions are common.
-            && [0, 8]
-                .iter()
-                .all(|offset| count(offset) <= 1 + total / 1000)
-    }
-
     let (patterns, swaps, loads) = join!(
         scan_patterns(ctx),
         // lock cmpxchg [rip + x], r64
@@ -123,7 +41,7 @@ impl_resolver_singleton!(PEImage, GMalloc, |ctx| async {
         for load in &loads {
             if let Ok(global) = img.memory.rip4(*load)
                 && let Some(functions) = candidates.get_mut(&global)
-                && let Some(function) = called_function(img, load + 4)
+                && let Some(function) = called_function(img, load + 4, Register::RCX)
             {
                 *functions.entry(function).or_default() += 1;
             }
@@ -159,8 +77,125 @@ impl_resolver_singleton!(ElfImage, GMalloc, |ctx| async {
         ctx.resolve(GMallocPatterns::resolver()),
         ctx.resolve(GMallocString::resolver()),
     );
-    Ok(Self(patterns.map(|r| r.0).or(strings.map(|r| r.0))?))
+    if let Ok(found) = patterns.map(|r| r.0).or(strings.map(|r| r.0)) {
+        return Ok(Self(found));
+    }
+
+    // Up to 4.8 the only sign is that GMalloc is created on first use in many places.
+    //   cmp [GMalloc], 0    or    mov rdi, [GMalloc]
+    //                             test rdi, rdi
+    //   jne ...
+    //   call FMemory::GCreateMalloc
+    let (compares, tests, loads) = join!(
+        ctx.scan(Pattern::new("48 83 3d | ?? ?? ?? ?? 00 75 ?? e8").unwrap()),
+        ctx.scan(Pattern::new("48 8b 3d | ?? ?? ?? ?? 48 85 ff 75 ?? e8").unwrap()),
+        ctx.scan(Pattern::new("48 8b 3d | ?? ?? ?? ??").unwrap()),
+    );
+    let img = ctx.image();
+    let globals = compares
+        .into_iter()
+        // the comparison ends with an immediate
+        .map(|address| Ok(img.memory.rip4(address)? + 1))
+        .chain(tests.into_iter().map(|a| Ok(img.memory.rip4(a)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut functions = HashMap::<_, HashMap<_, usize>>::new();
+    for load in loads {
+        if let Ok(global) = img.memory.rip4(load)
+            && let Some(function) = called_function(img, load + 4, Register::RDI)
+        {
+            *functions
+                .entry(global)
+                .or_default()
+                .entry(function)
+                .or_default() += 1;
+        }
+    }
+    let found = globals
+        .into_iter()
+        .counts()
+        .into_iter()
+        .filter(|(global, count)| *count >= 500 && functions.get(global).is_some_and(is_malloc))
+        .map(|(global, _)| global);
+    Ok(Self(ensure_one(found)?))
 });
+
+/// Returns the vtable offset of the function that is called on the object in `this`.
+fn called_function(img: &Image<'_>, address: u64, this: Register) -> Option<u32> {
+    let code = img.memory.range_from(address..).ok()?;
+    let code = &code[..code.len().min(96)];
+    let mut vtable = None;
+    let mut function = None;
+    let mut branches = vec![];
+
+    for inst in Decoder::with_ip(64, code, address, DecoderOptions::NONE)
+        .iter()
+        .take(16)
+    {
+        let to = inst.op0_register();
+        match inst.code() {
+            Code::Call_rm64 | Code::Jmp_rm64 => {
+                let target = match inst.op0_kind() {
+                    OpKind::Memory if vtable == Some(inst.memory_base()) => {
+                        return Some(inst.memory_displacement32());
+                    }
+                    // Control flow guard calls the function in rax through a global.
+                    OpKind::Memory if inst.memory_base() == Register::RIP => Register::RAX,
+                    OpKind::Memory => return None,
+                    _ => to,
+                };
+                return function
+                    .filter(|(register, _)| *register == target)
+                    .map(|(_, offset)| offset);
+            }
+            Code::Mov_r64_rm64
+                if vtable.is_none()
+                    && inst.memory_base() == this
+                    && inst.memory_displacement32() == 0 =>
+            {
+                vtable = Some(to);
+            }
+            Code::Mov_r64_rm64 if vtable == Some(inst.memory_base()) => {
+                function = Some((to, inst.memory_displacement32()));
+            }
+            // Something else is in the register now.
+            _ if vtable.is_none()
+                && to.full_register() == this
+                && !matches!(inst.mnemonic(), Mnemonic::Cmp | Mnemonic::Test) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        match inst.flow_control() {
+            FlowControl::ConditionalBranch => branches.push(inst.near_branch_target()),
+            // The next instruction is only reached if an earlier branch goes there.
+            FlowControl::Return | FlowControl::UnconditionalBranch
+                if branches.contains(&inst.next_ip()) => {}
+            FlowControl::Call
+            | FlowControl::Return
+            | FlowControl::Interrupt
+            | FlowControl::UnconditionalBranch => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Checks that the functions called through a global are like the ones FMemory calls on GMalloc.
+/// Their positions are not checked because games can add functions to FMalloc.
+fn is_malloc(functions: &HashMap<u32, usize>) -> bool {
+    let count = |offset: &u32| functions.get(offset).copied().unwrap_or(0);
+    let total = functions.values().sum::<usize>();
+
+    // FMemory calls Malloc, Realloc, Free and several others.
+    // The wrong globals that the scans find have 4 at most.
+    functions.len() > 4
+        // The first two functions are the destructor and Exec, which are hardly ever called on GMalloc.
+        // The console manager is called in similar places, but its first two functions are common.
+        && [0, 8]
+            .iter()
+            .all(|offset| count(offset) <= 1 + total / 1000)
+}
 
 #[derive(Debug, PartialEq)]
 #[cfg_attr(

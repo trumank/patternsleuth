@@ -224,6 +224,20 @@ impl_resolver_singleton!(ElfImage, GNativesViaDispatch, |ctx| async {
         }
     }
 
+    // Older versions store member function pointers, which take 16 bytes.
+    //   movzx eax, byte [rax]
+    //   shl rax, 4
+    //   mov rcx, [rax + GNatives]
+    let loads = ctx
+        .scan(
+            Pattern::new("0f b6 00?????? 48 c1 11100??? 04 48 8b 10?????? | ?? ?? ?? ??").unwrap(),
+        )
+        .await;
+    for address in loads {
+        let table = ctx.image().memory.u32_le(address)?;
+        *tables.entry(table as u64).or_default() += 1;
+    }
+
     let Some((table, uses)) = tables.iter().max_by_key(|(_, uses)| **uses) else {
         bail_out!("found no opcode dispatch");
     };

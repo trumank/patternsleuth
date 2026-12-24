@@ -318,7 +318,7 @@ async fn scan_branch_name(ctx: &crate::resolvers::AsyncContext<'_>) -> Vec<Engin
     let res = join_all(
         BRANCHES
             .iter()
-            .map(|b| async move { (b.len(), ctx.scan(util::utf16_pattern(b)).await) }),
+            .map(|b| async move { (b.len(), util::tchar_strings(ctx, [*b]).await) }),
     )
     .await;
 
@@ -326,7 +326,15 @@ async fn scan_branch_name(ctx: &crate::resolvers::AsyncContext<'_>) -> Vec<Engin
     res.iter()
         .flat_map(|(prefix, addresses)| addresses.iter().map(move |a| (*prefix, *a)))
         .filter_map(|(prefix, a)| {
-            let s = mem.read_wstring(a).ok()?;
+            // the second character is not zero, so this is the upper half of the first one
+            let s = if is_elf(ctx) && mem.u16_le(a + 2).ok()? == 0 {
+                (a..)
+                    .step_by(4)
+                    .map_while(|a| char::from_u32(mem.u32_le(a).ok()?).filter(|c| *c != '\0'))
+                    .collect()
+            } else {
+                mem.read_wstring(a).ok()?
+            };
             let version = s.get(prefix..)?;
             // trailing junk is expected, e.g. "++UE4+Release-4.25Plus"
             let (major, rest) = split_number(version)?;
@@ -344,12 +352,7 @@ fn split_number(s: &str) -> Option<(u16, &str)> {
 
 /// Linux executables have no version resource, so less is known about them.
 fn is_elf(ctx: &AsyncContext<'_>) -> bool {
-    match ctx.image().image_type {
-        #[cfg(feature = "image-elf")]
-        crate::image::ImageType::ElfImage(_) => true,
-        #[cfg(feature = "image-pe")]
-        crate::image::ImageType::PEImage(_) => false,
-    }
+    util::is_elf(ctx.image())
 }
 
 /// Lead at which the marker strings stand on their own, and nothing is accepted against them.
@@ -1391,12 +1394,7 @@ fn resolve_axis<T: PartialEq>(
 }
 
 async fn fingerprint(ctx: &AsyncContext<'_>) -> crate::resolvers::Result<Vec<usize>> {
-    let found = join_all(
-        MARKERS
-            .iter()
-            .map(|m| ctx.scan(util::utf16_pattern(m.string))),
-    )
-    .await;
+    let found = join_all(MARKERS.iter().map(|m| util::tchar_strings(ctx, [m.string]))).await;
     let present = found.iter().map(|a| !a.is_empty()).collect_vec();
     if present.iter().filter(|p| **p).count() < MIN_MARKERS_PRESENT {
         bail_out!("too few marker strings to fingerprint");

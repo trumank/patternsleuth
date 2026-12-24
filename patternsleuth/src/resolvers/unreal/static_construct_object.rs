@@ -443,17 +443,9 @@ impl_resolver_singleton!(PEImage, StaticConstructObjectInternalString, |ctx| asy
 pub struct StaticConstructObjectInternalClassFlags(pub u64);
 impl_resolver_singleton!(all, StaticConstructObjectInternalClassFlags, |ctx| async {
     use iced_x86::{Code, FlowControl, Instruction, Mnemonic, OpKind, Register};
+    use itertools::Itertools;
 
     use crate::{Image, image::ImageType, resolvers::Context};
-
-    #[allow(unreachable_patterns)]
-    fn is_elf(img: &Image<'_>) -> bool {
-        match &img.image_type {
-            #[cfg(feature = "image-elf")]
-            ImageType::ElfImage(_) => true,
-            _ => false,
-        }
-    }
 
     // Some protected games have no exception directory, or one that is not filled in.
     fn has_functions(img: &Image<'_>, code: &[u64]) -> bool {
@@ -512,7 +504,7 @@ impl_resolver_singleton!(all, StaticConstructObjectInternalClassFlags, |ctx| asy
         let instructions = instructions_after(img, after_test, has_functions)?;
         // On Linux rsp changes while the arguments are pushed.
         // The bool is found by the store that clears it instead.
-        let is_elf = is_elf(img);
+        let is_elf = util::is_elf(img);
         let locals = instructions
             .iter()
             .filter(|i| {
@@ -569,11 +561,29 @@ impl_resolver_singleton!(all, StaticConstructObjectInternalClassFlags, |ctx| asy
     .await
     .concat();
 
+    // mov reg, CLASS_Native | CLASS_Intrinsic
+    // and reg, dword ptr [class + ClassFlags]
+    let loads = join_all(
+        [
+            "10111??? 80 00 00 10 23 10?????? ?? 00 00 00 |",
+            "10111??? 80 00 00 10 0100???? 23 10?????? ?? 00 00 00 |",
+            "10111??? 80 00 00 10 0100???? 23 10???100 24 ?? 00 00 00 |",
+        ]
+        .iter()
+        .filter(|_| util::is_elf(ctx.image()))
+        .map(|p| ctx.scan(Pattern::new(p).unwrap())),
+    )
+    .await
+    .concat();
+
     let img = ctx.image();
     let has_functions = has_functions(img, &tests);
     let mut found = vec![];
-    for after_test in tests {
-        let class_flags = img.memory.u32_le(after_test - 8)? as u64;
+    // The offset of ClassFlags is followed by the immediate only if it is in the same instruction.
+    let tests = tests.into_iter().map(|address| (address, address - 8));
+    let loads = loads.into_iter().map(|address| (address, address - 4));
+    for (after_test, class_flags) in tests.chain(loads) {
+        let class_flags = img.memory.u32_le(class_flags)? as u64;
         if constructs_object(img, after_test, class_flags, has_functions).unwrap_or(false) {
             found.push(after_test);
         }
@@ -581,6 +591,19 @@ impl_resolver_singleton!(all, StaticConstructObjectInternalClassFlags, |ctx| asy
 
     if has_functions {
         let fns = util::root_functions(ctx, &found)?;
+        if util::is_elf(img) {
+            // It is inlined in a few functions up to 4.10, but those are called far less often.
+            let mut calls = vec![];
+            for f in fns.into_iter().unique() {
+                calls.push((util::scan_xcalls(ctx, &[f]).await.len(), f));
+            }
+            calls.sort_unstable_by(|a, b| b.cmp(a));
+            return match calls[..] {
+                [(_, f)] => Ok(Self(f)),
+                [(most, f), (next, _), ..] if most > next * 4 => Ok(Self(f)),
+                _ => Ok(Self(ensure_one(calls.into_iter().map(|(_, f)| f))?)),
+            };
+        }
         return Ok(Self(ensure_one(fns)?));
     }
 

@@ -302,13 +302,7 @@ fn leads_to(img: &Image<'_>, f: u64, address: u64) -> bool {
 
 // on linux we use u16"causeevent="
 impl_resolver_singleton!(ElfImage, UGameEngineTick, |ctx| async {
-    let strings = ["causeevent=\0", "CAUSEEVENT \0"];
-    let strings: Vec<_> = join_all(strings.map(|s| ctx.scan(util::utf16_pattern(s))))
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
-
+    let strings = util::tchar_strings(ctx, ["causeevent=\0", "CAUSEEVENT \0"]).await;
     let refs = util::scan_xrefs(ctx, &strings).await;
 
     let fns = util::root_functions(ctx, &refs)?;

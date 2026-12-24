@@ -48,6 +48,9 @@ impl_resolver_singleton!(ElfImage, FNameCtorWchar, |ctx| async {
     if let Ok(constructor) = ensure_one(ctx.scan(Pattern::new(body).unwrap()).await) {
         return Ok(Self(constructor));
     }
+    if let Some(constructor) = most_called_with_name(ctx).await {
+        return Ok(Self(constructor));
+    }
 
     let strings = [
         "\0Engine\0",
@@ -131,6 +134,61 @@ impl_resolver_singleton!(ElfImage, FNameCtorWchar, |ctx| async {
     */
     Ok(Self(result))
 });
+
+/// Finds the function that is called the most with a wide string and `FNAME_Add`.
+/// In older versions that is the constructor by a wide margin.
+#[cfg(feature = "image-elf")]
+async fn most_called_with_name(ctx: &AsyncContext<'_>) -> Option<u64> {
+    use iced_x86::OpKind;
+    use std::collections::HashMap;
+
+    let img = ctx.image();
+    let is_wide = |address: u64| {
+        let bytes = img.memory.range(address..address + 4);
+        bytes.is_ok_and(|b| b[0] != 0 && b[1] == 0 && b[3] == 0)
+    };
+    //   mov esi, Name
+    //   mov edx, FNAME_Add
+    //   call FName::FName
+    let mut calls = HashMap::<u64, usize>::new();
+    for address in ctx.scan(Pattern::new("ba 01 00 00 00").unwrap()).await {
+        let mut name = match img.memory.range(address - 5..address) {
+            Ok([0xbe, name @ ..]) => name.try_into().ok().map(u32::from_le_bytes),
+            _ => None,
+        }
+        .map(u64::from);
+        let Ok(bytes) = img.memory.range_from(address..) else {
+            continue;
+        };
+        for inst in Decoder::with_ip(64, bytes, address, DecoderOptions::NONE)
+            .iter()
+            .take(6)
+        {
+            match inst.flow_control() {
+                FlowControl::Next if inst.op0_register().full_register() == Register::RSI => {
+                    name = if inst.is_ip_rel_memory_operand() && inst.mnemonic() == Mnemonic::Lea {
+                        Some(inst.ip_rel_memory_address())
+                    } else if inst.op1_kind() == OpKind::Immediate32 {
+                        Some(inst.immediate32().into())
+                    } else {
+                        None
+                    };
+                }
+                FlowControl::Next => {}
+                FlowControl::Call if name.is_some_and(is_wide) => {
+                    *calls.entry(inst.near_branch_target()).or_default() += 1;
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    let count = |f: Option<&(u64, usize)>| f.map_or(0, |(_, count)| *count);
+    let mut calls = calls.into_iter().collect::<Vec<_>>();
+    calls.sort_unstable_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let is_clear = count(calls.first()) >= 1000 && count(calls.first()) > count(calls.get(1)) * 2;
+    is_clear.then(|| calls[0].0)
+}
 
 #[cfg(feature = "image-pe")]
 mod wchar_ctor {
@@ -728,6 +786,38 @@ impl_resolver_singleton!(ElfImage, FNameToString, |ctx| async {
     .collect::<Vec<_>>();
     if !resizes.is_empty() {
         return Ok(Self(ensure_one(util::root_functions(ctx, &resizes)?)?));
+    }
+
+    // Older versions resize the string after measuring its length.
+    //   add eax, 6                 room for the number
+    //   mov dword [out+8], 0
+    //   cmp dword [out+0xc], eax
+    let resizes = join_all(
+        [
+            "83 c0 06 | c7 01000??? 08 00 00 00 00 39 01000??? 0c",
+            "83 c0 06 | 41 c7 01000??? 08 00 00 00 00 41 39 01000??? 0c",
+            "83 c0 06 | 41 c7 44 24 08 00 00 00 00 41 39 44 24 0c",
+        ]
+        .map(|p| ctx.scan(Pattern::new(p).unwrap())),
+    )
+    .await
+    .concat();
+    // The overload that returns a string has `out` in rdi.
+    let fills_argument = |address: &u64| {
+        let img = ctx.image();
+        let bytes = img.memory.range(*address..*address + 3).ok()?;
+        //   mov out, rsi
+        let copy = match bytes {
+            [0x41, _, modrm] => [0x49, 0x89, 0xf0 | modrm & 7],
+            [_, modrm, _] => [0x48, 0x89, 0xf0 | modrm & 7],
+            _ => return None,
+        };
+        let start = img.get_root_function(*address).ok()??.range.start;
+        let bytes = img.memory.range(start..*address).ok()?;
+        bytes.windows(3).any(|b| b == copy).then_some(start)
+    };
+    if let Ok(function) = ensure_one(resizes.iter().filter_map(fills_argument)) {
+        return Ok(Self(function));
     }
 
     let strings = ctx.scan(util::utf16_pattern("SkySphereMesh\0")).await;
