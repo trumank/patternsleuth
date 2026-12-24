@@ -57,7 +57,6 @@ impl_resolver_singleton!(all, GUObjectArrayPatterns, |ctx| async {
         "75 ?? 48 ?? ?? 48 8D 0D | ?? ?? ?? ?? E8 ?? ?? ?? ?? 45 33 C9 4C 89 74 24",
         "45 84 c0 48 c7 41 10 00 00 00 00 b8 ff ff ff ff 4c 8d 1d | ?? ?? ?? ?? 89 41 08 4c 8b d1 4c 89 19 0f 45 05 ?? ?? ?? ?? ff c0 89 41 08 3b 05",
         "81 ce 00 00 00 02 83 e0 fb 89 47 08 48 8d 0d | ?? ?? ?? ?? 48 89 fa 45 31 c0 e8 ?? ?? ?? ??",
-        "E8 ?? ?? ?? ?? 8B 05 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? 03 0D | ?? ?? ?? ?? 29 C8 87 05",
     ];
     // mov imm32 pattern for linux
     let patterns1 = [
@@ -93,13 +92,20 @@ impl_resolver_singleton!(all, GUObjectArrayPatterns, |ctx| async {
     ];
     // `ObjObjects.Num() - ObjFirstGCIndex - <available count>` inlined into a stat update.
     // order and spacing depends on version so capture all three and match against known spacings
-    let num_minus_available =
-        Pattern::new("8B 05 [ ?? ?? ?? ?? ] 2B 05 [ ?? ?? ?? ?? ] 2B 05 [ ?? ?? ?? ?? ]").unwrap();
+    let num_minus_available = [
+        "8B 05 [ ?? ?? ?? ?? ] 2B 05 [ ?? ?? ?? ?? ] 2B 05 [ ?? ?? ?? ?? ]",
+        // linux adds up the last two first
+        "E8 ?? ?? ?? ?? 8B 05 [ ?? ?? ?? ?? ] 8B 0D [ ?? ?? ?? ?? ] 03 0D [ ?? ?? ?? ?? ] 29 C8 87 05",
+    ];
 
     let (res0, res1, res2) = join!(
         join_all(patterns.iter().map(|p| ctx.scan(Pattern::new(p).unwrap()))),
         join_all(patterns1.iter().map(|p| ctx.scan(Pattern::new(p).unwrap()))),
-        ctx.scan_tagged((), num_minus_available),
+        join_all(
+            num_minus_available
+                .iter()
+                .map(|p| ctx.scan_tagged((), Pattern::new(p).unwrap()))
+        ),
     );
 
     let res1 = res1
@@ -108,10 +114,10 @@ impl_resolver_singleton!(all, GUObjectArrayPatterns, |ctx| async {
         .map(|a| -> Result<_> { Ok(ctx.image().memory.u32_le(*a)? as u64) });
 
     let res2 = res2
-        .2
         .iter()
-        .map(|a| -> Result<_> {
-            let Some(caps) = ctx.image().memory.captures(&res2.1, *a)? else {
+        .flat_map(|(_, pattern, addresses)| addresses.iter().map(move |a| (pattern, a)))
+        .map(|(pattern, a)| -> Result<_> {
+            let Some(caps) = ctx.image().memory.captures(pattern, *a)? else {
                 return Ok(None);
             };
             let mut operands = [caps[0].rip(), caps[1].rip(), caps[2].rip()];
