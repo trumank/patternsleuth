@@ -8,7 +8,9 @@ use patternsleuth_scanner::Pattern;
 use crate::{
     MemoryTrait,
     disassemble::{Control, disassemble},
-    resolvers::{Result, impl_resolver_singleton, try_ensure_one, unreal::util},
+    resolvers::{
+        AsyncContext, Result, ensure_one, impl_resolver_singleton, try_ensure_one, unreal::util,
+    },
 };
 
 #[derive(Debug, PartialEq)]
@@ -20,20 +22,9 @@ pub struct GMalloc(pub u64);
 impl_resolver_singleton!(collect, GMalloc);
 
 impl_resolver_singleton!(PEImage, GMalloc, |ctx| async {
-    use crate::{Image, resolvers::ensure_one};
+    use crate::Image;
     use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic};
     use std::collections::HashMap;
-
-    /// Vtable offsets of FMalloc::Malloc, FMalloc::Realloc and FMalloc::Free.
-    const LAYOUTS: [[u32; 3]; 7] = [
-        [0x18, 0x20, 0x28], // 4.4 to 4.11
-        [0x10, 0x18, 0x20], // 4.2 and 4.12 to 4.24
-        [0x10, 0x20, 0x30], // 4.25 to 5.1
-        [0x20, 0x30, 0x40], // 5.2
-        [0x28, 0x38, 0x48], // 5.3 and up
-        [0x20, 0x28, 0x30], // 4.11 with a function added by the game
-        [0x30, 0x40, 0x50], // 5.5 with a function added by the game
-    ];
 
     /// Returns the vtable offset of the function that is called on the object in rcx.
     fn called_function(img: &Image<'_>, address: u64) -> Option<u32> {
@@ -97,24 +88,24 @@ impl_resolver_singleton!(PEImage, GMalloc, |ctx| async {
         None
     }
 
-    /// Checks that the functions called through a global are the ones FMemory calls on GMalloc.
+    /// Checks that the functions called through a global are like the ones FMemory calls on GMalloc.
+    /// Their positions are not checked because games can add functions to FMalloc.
     fn is_malloc(functions: &HashMap<u32, usize>) -> bool {
         let count = |offset: &u32| functions.get(offset).copied().unwrap_or(0);
         let total = functions.values().sum::<usize>();
 
-        // The first two functions are the destructor and Exec, which are hardly ever called on GMalloc.
-        // The console manager is called in similar places, but its first two functions are common.
-        [0, 8]
-            .iter()
-            .all(|offset| count(offset) <= 1 + total / 1000)
-            && LAYOUTS.iter().any(|layout| {
-                layout.iter().all(|offset| count(offset) > 0)
-                    && layout.iter().map(count).sum::<usize>() * 4 >= total
-            })
+        // FMemory calls Malloc, Realloc, Free and several others.
+        // The wrong globals that the scans find have 4 at most.
+        functions.len() > 4
+            // The first two functions are the destructor and Exec, which are hardly ever called on GMalloc.
+            // The console manager is called in similar places, but its first two functions are common.
+            && [0, 8]
+                .iter()
+                .all(|offset| count(offset) <= 1 + total / 1000)
     }
 
     let (patterns, swaps, loads) = join!(
-        ctx.resolve(GMallocPatterns::resolver()),
+        scan_patterns(ctx),
         // lock cmpxchg [rip + x], r64
         // FMemory::EnablePurgatoryTests and FMemory::EnablePoisonTests replace GMalloc this way.
         // The first one exists since 4.12.
@@ -123,7 +114,6 @@ impl_resolver_singleton!(PEImage, GMalloc, |ctx| async {
         ctx.scan(Pattern::new("48 8b 0d | ?? ?? ?? ??").unwrap()),
     );
 
-    let patterns = patterns.map(|r| r.0).ok();
     let img = ctx.image();
     let check = |candidates: Vec<u64>| {
         let mut candidates: HashMap<u64, HashMap<u32, usize>> = candidates
@@ -149,14 +139,14 @@ impl_resolver_singleton!(PEImage, GMalloc, |ctx| async {
         swaps
             .iter()
             .filter_map(|swap| img.memory.rip4(*swap).ok())
-            .chain(patterns)
+            .chain(patterns.iter().copied())
             .collect(),
     );
     if found.is_empty() {
         let string = ctx.resolve(GMallocString::resolver()).await?.0;
         found = check(vec![string]);
-        // The game may have changed FMalloc, but then both methods have to agree.
-        if found.is_empty() && patterns == Some(string) {
+        // Without enough calls to tell, both methods have to agree.
+        if found.is_empty() && patterns.contains(&string) {
             found.push(string);
         }
     }
@@ -179,6 +169,11 @@ impl_resolver_singleton!(ElfImage, GMalloc, |ctx| async {
 )]
 pub struct GMallocPatterns(pub u64);
 impl_resolver_singleton!(all, GMallocPatterns, |ctx| async {
+    Ok(Self(ensure_one(scan_patterns(ctx).await)?))
+});
+
+/// Every global that one of the patterns finds
+async fn scan_patterns(ctx: &AsyncContext<'_>) -> Vec<u64> {
     let patterns = [
         "48 ?? ?? f0 ?? 0f b1 ?? | ?? ?? ?? ?? 74 ?? ?? 85 ?? 74 ?? ?? 8b", // Purgatory
         "eb 03 ?? 8b ?? 48 8b ?? f0 ?? 0f b1 ?? | ?? ?? ?? ?? 74 ?? ?? 85 ?? 74 ?? ?? 8b", // Purg_notX
@@ -196,12 +191,13 @@ impl_resolver_singleton!(all, GMallocPatterns, |ctx| async {
         "48 89 5C 24 08 57 48 83 EC 20 48 8B F9 8B DA 48 8B 0D | ?? ?? ?? ?? 48 85 C9 75 2E 65 48 8B 04 25 58 00 00 00 44 8B 05 ?? ?? ?? ?? BA 18 00 00 00 4E 8B 04 C0 42 8B 04 02 39 05 ?? ?? ?? ?? 7E 09 EB 1E 48 8B 0D ?? ?? ?? ?? 48 8B 01 44 8B C3 48 8B D7 48 8B 5C 24 30 48 83 C4 20 5F 48 FF 60 10 48 8D 0D",
     ];
 
-    let res = join_all(patterns.iter().map(|p| ctx.scan(Pattern::new(p).unwrap()))).await;
-
-    Ok(Self(try_ensure_one(res.iter().flatten().map(
-        |a| -> Result<_> { Ok(ctx.image().memory.rip4(*a)?) },
-    ))?))
-});
+    join_all(patterns.iter().map(|p| ctx.scan(Pattern::new(p).unwrap())))
+        .await
+        .iter()
+        .flatten()
+        .filter_map(|a| ctx.image().memory.rip4(*a).ok())
+        .collect()
+}
 
 #[derive(Debug, PartialEq)]
 #[cfg_attr(
