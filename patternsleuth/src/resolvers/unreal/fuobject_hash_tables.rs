@@ -67,8 +67,37 @@ impl_resolver_singleton!(ElfImage, FUObjectHashTablesGet, |ctx| async {
     ))?))
 });
 
-impl_resolver_singleton!(ElfImage, FUObjectHashTablesSingleton, |_ctx| async {
-    resolvers::bail_out!("ElfImage unimplemented");
+impl_resolver_singleton!(ElfImage, FUObjectHashTablesSingleton, |ctx| async {
+    use std::collections::HashSet;
+
+    // The first call to Get constructs the static and registers its destructor.
+    //   mov edi, Singleton
+    //   call FUObjectHashTables::FUObjectHashTables
+    //   mov edi, FUObjectHashTables::~FUObjectHashTables
+    //   mov esi, Singleton
+    //   mov edx, __dso_handle
+    //   call __cxa_atexit
+    let img = ctx.image();
+    let mut statics = HashSet::new();
+    for address in ctx
+        .scan(
+            Pattern::new(
+                "bf ?? ?? ?? ?? e8 | ?? ?? ?? ?? bf ?? ?? ?? ?? be ?? ?? ?? ?? ba ?? ?? ?? ?? e8",
+            )
+            .unwrap(),
+        )
+        .await
+    {
+        let object = img.memory.u32_le(address - 5)?;
+        if object == img.memory.u32_le(address + 10)? {
+            statics.insert((object as u64, img.memory.rip4(address)?));
+        }
+    }
+    let tables = statics
+        .into_iter()
+        .filter(|(_, constructor)| hash_tables::are_constructed_after(img, *constructor))
+        .map(|(object, _)| object);
+    Ok(Self(resolvers::ensure_one(tables)?))
 });
 
 impl_resolver!(ElfImage, FUObjectHashTablesUsers, |_ctx| async {
@@ -168,7 +197,7 @@ impl_resolver_singleton!(PEImage, FUObjectHashTablesSingleton, |ctx| async {
     Ok(Self(resolvers::ensure_one(inlined.chain(returned))?))
 });
 
-#[cfg(feature = "image-pe")]
+#[cfg_attr(not(feature = "image-pe"), allow(dead_code))]
 mod hash_tables {
     use std::collections::{BTreeSet, HashMap, HashSet};
 

@@ -18,6 +18,13 @@ use crate::{
 pub struct StaticConstructObjectInternal(pub u64);
 impl_resolver_singleton!(collect, StaticConstructObjectInternal);
 impl_resolver_singleton!(ElfImage, StaticConstructObjectInternal, |ctx| async {
+    if let Ok(flags) = ctx
+        .resolve(StaticConstructObjectInternalClassFlags::resolver())
+        .await
+    {
+        return Ok(Self(flags.0));
+    }
+
     let any = join!(
         ctx.resolve(StaticConstructObjectInternalPatterns::resolver()),
         ctx.resolve(StaticConstructObjectInternalString::resolver()),
@@ -434,157 +441,159 @@ impl_resolver_singleton!(PEImage, StaticConstructObjectInternalString, |ctx| asy
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct StaticConstructObjectInternalClassFlags(pub u64);
-impl_resolver_singleton!(collect, StaticConstructObjectInternalClassFlags);
-impl_resolver_singleton!(
-    ElfImage,
-    StaticConstructObjectInternalClassFlags,
-    |_ctx| async {
-        crate::resolvers::bail_out!("not implemented for ELF images");
-    }
-);
+impl_resolver_singleton!(all, StaticConstructObjectInternalClassFlags, |ctx| async {
+    use iced_x86::{Code, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
-impl_resolver_singleton!(
-    PEImage,
-    StaticConstructObjectInternalClassFlags,
-    |ctx| async {
-        use iced_x86::{Code, FlowControl, Instruction, Mnemonic, OpKind, Register};
+    use crate::{Image, image::ImageType, resolvers::Context};
 
-        use crate::{Image, image::ImageType, resolvers::Context};
-
-        // Some protected games have no exception directory, or one that is not filled in.
-        fn has_functions(img: &Image<'_>, code: &[u64]) -> bool {
-            matches!(
-                &img.image_type,
-                ImageType::PEImage(pe) if !pe.exception_directory_range.is_empty()
-            ) && code
-                .iter()
-                .any(|address| matches!(img.get_root_function(*address), Ok(Some(_))))
+    #[allow(unreachable_patterns)]
+    fn is_elf(img: &Image<'_>) -> bool {
+        match &img.image_type {
+            #[cfg(feature = "image-elf")]
+            ImageType::ElfImage(_) => true,
+            _ => false,
         }
+    }
 
-        // Every instruction that can run after `from` in the same function.
-        fn instructions_after(
-            img: &Image<'_>,
-            from: u64,
-            has_functions: bool,
-        ) -> Result<Vec<Instruction>> {
-            let function = if has_functions {
-                Some(
-                    img.get_root_function(from)?
-                        .context("not in a function")?
-                        .range
-                        .start,
-                )
+    // Some protected games have no exception directory, or one that is not filled in.
+    fn has_functions(img: &Image<'_>, code: &[u64]) -> bool {
+        #[cfg(feature = "image-pe")]
+        if let ImageType::PEImage(pe) = &img.image_type
+            && pe.exception_directory_range.is_empty()
+        {
+            return false;
+        }
+        code.iter()
+            .any(|address| matches!(img.get_root_function(*address), Ok(Some(_))))
+    }
+
+    // Every instruction that can run after `from` in the same function.
+    fn instructions_after(
+        img: &Image<'_>,
+        from: u64,
+        has_functions: bool,
+    ) -> Result<Vec<Instruction>> {
+        let function = if has_functions {
+            Some(
+                img.get_root_function(from)?
+                    .context("not in a function")?
+                    .range
+                    .start,
+            )
+        } else {
+            None
+        };
+
+        let mut instructions = vec![];
+        disassemble(img, from, |inst| {
+            let inside = if function.is_some() {
+                img.get_root_function(inst.ip())?.map(|f| f.range.start) == function
             } else {
-                None
+                inst.ip().abs_diff(from) < 0x1000
             };
-
-            let mut instructions = vec![];
-            disassemble(img, from, |inst| {
-                let inside = if function.is_some() {
-                    img.get_root_function(inst.ip())?.map(|f| f.range.start) == function
-                } else {
-                    inst.ip().abs_diff(from) < 0x1000
-                };
-                if !inside {
-                    return Ok(Control::Break);
-                }
-                instructions.push(*inst);
-                Ok(Control::Continue)
-            })?;
-            Ok(instructions)
-        }
-
-        // StaticAllocateObject gets the address of bRecycledSubobject after the ClassFlags test.
-        // ClassConstructor is only called if bRecycledSubobject is still false.
-        // CreateDefaultObject also tests ClassFlags and calls ClassConstructor, but it has no such check.
-        fn constructs_object(
-            img: &Image<'_>,
-            after_test: u64,
-            class_flags: u64,
-            has_functions: bool,
-        ) -> Result<bool> {
-            let instructions = instructions_after(img, after_test, has_functions)?;
-            let locals = instructions
-                .iter()
-                .filter(|i| {
-                    i.mnemonic() == Mnemonic::Lea
-                        && matches!(i.memory_base(), Register::RSP | Register::RBP)
-                })
-                .map(|i| (i.memory_base(), i.memory_displacement64()))
-                .collect::<HashSet<_>>();
-
-            // ClassConstructor is stored shortly before ClassFlags in UClass.
-            let is_constructor = |i: &Instruction| {
-                i.op_kinds().any(|k| k == OpKind::Memory)
-                    && !matches!(i.memory_base(), Register::RSP | Register::RIP)
-                    && (0x10..=0x30).contains(&class_flags.wrapping_sub(i.memory_displacement64()))
-            };
-
-            for recycled in instructions.iter().filter(|i| {
-                matches!(i.code(), Code::Cmp_rm8_imm8 | Code::Cmp_rm8_r8)
-                    && locals.contains(&(i.memory_base(), i.memory_displacement64()))
-            }) {
-                for constructor in instructions_after(img, recycled.next_ip(), has_functions)?
-                    .iter()
-                    .filter(|i| is_constructor(i))
-                {
-                    if constructor.flow_control() == FlowControl::IndirectCall {
-                        return Ok(true);
-                    }
-                    if constructor.code() == Code::Mov_r64_rm64
-                        && instructions_after(img, constructor.next_ip(), has_functions)?
-                            .iter()
-                            .any(|i| {
-                                i.flow_control() == FlowControl::IndirectCall
-                                    && i.op0_kind() == OpKind::Register
-                                    && i.op0_register() == constructor.op0_register()
-                            })
-                    {
-                        return Ok(true);
-                    }
-                }
+            if !inside {
+                return Ok(Control::Break);
             }
-            Ok(false)
-        }
-
-        // test dword ptr [class + ClassFlags], CLASS_Native | CLASS_Intrinsic
-        let tests = join_all(
-            [
-                "f7 10000??? ?? 00 00 00 80 00 00 10 |",
-                "f7 84 24 ?? 00 00 00 80 00 00 10 |",
-            ]
-            .iter()
-            .map(|p| ctx.scan(Pattern::new(p).unwrap())),
-        )
-        .await
-        .concat();
-
-        let img = ctx.image();
-        let has_functions = has_functions(img, &tests);
-        let mut found = vec![];
-        for after_test in tests {
-            let class_flags = img.memory.u32_le(after_test - 8)? as u64;
-            if constructs_object(img, after_test, class_flags, has_functions).unwrap_or(false) {
-                found.push(after_test);
-            }
-        }
-
-        if has_functions {
-            let fns = util::root_functions(ctx, &found)?;
-            return Ok(Self(ensure_one(fns)?));
-        }
-
-        // Without function bounds the start is the closest address before the test that is called.
-        let after_test = ensure_one(found)?;
-        let starts = (0..0x20).map(|i| (after_test & !0xf) - i * 0x10);
-        let calls = join_all(
-            starts.map(|s| ctx.scan_tagged2(s, Pattern::new(format!("e8 X0x{s:x}")).unwrap())),
-        )
-        .await;
-        let start = calls
-            .iter()
-            .find(|c| c.len() > 1)
-            .context("could not find the start of StaticConstructObject_Internal")?;
-        Ok(Self(start[0].0))
+            instructions.push(*inst);
+            Ok(Control::Continue)
+        })?;
+        Ok(instructions)
     }
-);
+
+    // StaticAllocateObject gets the address of bRecycledSubobject after the ClassFlags test.
+    // ClassConstructor is only called if bRecycledSubobject is still false.
+    // CreateDefaultObject also tests ClassFlags and calls ClassConstructor, but it has no such check.
+    fn constructs_object(
+        img: &Image<'_>,
+        after_test: u64,
+        class_flags: u64,
+        has_functions: bool,
+    ) -> Result<bool> {
+        let instructions = instructions_after(img, after_test, has_functions)?;
+        // On Linux rsp changes while the arguments are pushed.
+        // The bool is found by the store that clears it instead.
+        let is_elf = is_elf(img);
+        let locals = instructions
+            .iter()
+            .filter(|i| {
+                let is_cleared = i.code() == Code::Mov_rm8_imm8 && i.immediate8() == 0;
+                (i.mnemonic() == Mnemonic::Lea || is_elf && is_cleared)
+                    && matches!(i.memory_base(), Register::RSP | Register::RBP)
+            })
+            .map(|i| (i.memory_base(), i.memory_displacement64()))
+            .collect::<HashSet<_>>();
+
+        // ClassConstructor is stored shortly before ClassFlags in UClass.
+        let is_constructor = |i: &Instruction| {
+            i.op_kinds().any(|k| k == OpKind::Memory)
+                && !matches!(i.memory_base(), Register::RSP | Register::RIP)
+                && (0x10..=0x30).contains(&class_flags.wrapping_sub(i.memory_displacement64()))
+        };
+
+        for recycled in instructions.iter().filter(|i| {
+            matches!(i.code(), Code::Cmp_rm8_imm8 | Code::Cmp_rm8_r8)
+                && locals.contains(&(i.memory_base(), i.memory_displacement64()))
+        }) {
+            for constructor in instructions_after(img, recycled.next_ip(), has_functions)?
+                .iter()
+                .filter(|i| is_constructor(i))
+            {
+                if constructor.flow_control() == FlowControl::IndirectCall {
+                    return Ok(true);
+                }
+                if constructor.code() == Code::Mov_r64_rm64
+                    && instructions_after(img, constructor.next_ip(), has_functions)?
+                        .iter()
+                        .any(|i| {
+                            i.flow_control() == FlowControl::IndirectCall
+                                && i.op0_kind() == OpKind::Register
+                                && i.op0_register() == constructor.op0_register()
+                        })
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    // test dword ptr [class + ClassFlags], CLASS_Native | CLASS_Intrinsic
+    let tests = join_all(
+        [
+            "f7 10000??? ?? 00 00 00 80 00 00 10 |",
+            "f7 84 24 ?? 00 00 00 80 00 00 10 |",
+        ]
+        .iter()
+        .map(|p| ctx.scan(Pattern::new(p).unwrap())),
+    )
+    .await
+    .concat();
+
+    let img = ctx.image();
+    let has_functions = has_functions(img, &tests);
+    let mut found = vec![];
+    for after_test in tests {
+        let class_flags = img.memory.u32_le(after_test - 8)? as u64;
+        if constructs_object(img, after_test, class_flags, has_functions).unwrap_or(false) {
+            found.push(after_test);
+        }
+    }
+
+    if has_functions {
+        let fns = util::root_functions(ctx, &found)?;
+        return Ok(Self(ensure_one(fns)?));
+    }
+
+    // Without function bounds the start is the closest address before the test that is called.
+    let after_test = ensure_one(found)?;
+    let starts = (0..0x20).map(|i| (after_test & !0xf) - i * 0x10);
+    let calls = join_all(
+        starts.map(|s| ctx.scan_tagged2(s, Pattern::new(format!("e8 X0x{s:x}")).unwrap())),
+    )
+    .await;
+    let start = calls
+        .iter()
+        .find(|c| c.len() > 1)
+        .context("could not find the start of StaticConstructObject_Internal")?;
+    Ok(Self(start[0].0))
+});

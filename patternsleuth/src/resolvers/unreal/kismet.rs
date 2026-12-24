@@ -63,7 +63,10 @@ impl_resolver_singleton!(PEImage, GNatives, |ctx| async {
 });
 
 impl_resolver_singleton!(ElfImage, GNatives, |ctx| async {
-    // On Linux, only use skip function approach
+    // The function that reads the table is different in every version, the calls through it are not.
+    if let Ok(table) = ctx.resolve(GNativesViaDispatch::resolver()).await {
+        return Ok(Self(table.0));
+    }
     ctx.resolve(GNativesViaSkipFunction::resolver())
         .await
         .map(|r| Self(r.0))
@@ -205,8 +208,33 @@ impl_resolver_singleton!(PEImage, GNativesViaDispatch, |ctx| async {
     Ok(Self(*table))
 });
 
-impl_resolver_singleton!(ElfImage, GNativesViaDispatch, |_ctx| async {
-    bail_out!("GNativesViaDispatch not implemented for Linux");
+impl_resolver_singleton!(ElfImage, GNativesViaDispatch, |ctx| async {
+    // call [rax*8 + GNatives]
+    let calls = ctx
+        .scan(Pattern::new("ff 14 c5 | ?? ?? ?? ??").unwrap())
+        .await;
+
+    let mut tables = HashMap::<u64, usize>::new();
+    for address in calls {
+        // The opcode is loaded with `movzx eax, byte [rax]` shortly before the call.
+        let memory = &ctx.image().memory;
+        let before = memory.range(address - 0x18..address)?;
+        if before.windows(3).any(|b| b == [0x0f, 0xb6, 0x00]) {
+            *tables.entry(memory.u32_le(address)? as u64).or_default() += 1;
+        }
+    }
+
+    let Some((table, uses)) = tables.iter().max_by_key(|(_, uses)| **uses) else {
+        bail_out!("found no opcode dispatch");
+    };
+    let others = tables.values().sum::<usize>() - uses;
+    if *uses < 5 || others * 4 > *uses {
+        bail_out!(format!(
+            "best table has {uses} opcode dispatches and others have {others}"
+        ));
+    }
+
+    Ok(Self(*table))
 });
 
 /// Returns the table that an inlined FFrame::Step goes through, given an address where it advances Code.

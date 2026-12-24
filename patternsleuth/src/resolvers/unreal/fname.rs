@@ -39,6 +39,16 @@ impl_resolver_singleton!(ElfImage, FNameCtorWchar, |ctx| async {
     use crate::resolvers::ResolveError;
     use std::collections::HashSet;
 
+    // From 4.23 on the constructor measures the string and checks if it has wide characters.
+    // The find type stays in edx for the function that it calls after that.
+    let body = format!(
+        "53 48 89 f0 48 89 fb 48 85 f6 74 ?? 0f b7 38 31 c9 48 89 c6 66 85 ff 74 ?? {} 48 29 c6 48 d1 ee 89 f6 48 09 ce 48 89 c7 e8 ?? ?? ?? ?? 48 89 03 5b c3",
+        "?? ".repeat(0x2f)
+    );
+    if let Ok(constructor) = ensure_one(ctx.scan(Pattern::new(body).unwrap()).await) {
+        return Ok(Self(constructor));
+    }
+
     let strings = [
         "\0Engine\0",
         "\0Renderer\0",
@@ -694,6 +704,32 @@ pub struct FNameToString(pub u64);
 impl_resolver_singleton!(collect, FNameToString);
 
 impl_resolver_singleton!(ElfImage, FNameToString, |ctx| async {
+    // From 4.23 on both parts of the name are read before the string is resized.
+    //   shr esi, 6             length of the name
+    //   cmp dword [this+4], 0  number
+    //   je ...
+    //   add esi, 6             room for the number
+    let resizes = join_all(
+        [
+            "c1 ee 06 41 83 01111??? 04 00 0f 84 ?? ?? ?? ?? |",
+            "c1 ee 06 41 83 01111??? 04 00 74 ?? |",
+        ]
+        .map(|p| ctx.scan(Pattern::new(p).unwrap())),
+    )
+    .await
+    .into_iter()
+    .flatten()
+    .filter(|address| {
+        ctx.image()
+            .memory
+            .range(*address..*address + 6)
+            .is_ok_and(|bytes| bytes.windows(3).any(|b| b == [0x83, 0xc6, 0x06]))
+    })
+    .collect::<Vec<_>>();
+    if !resizes.is_empty() {
+        return Ok(Self(ensure_one(util::root_functions(ctx, &resizes)?)?));
+    }
+
     let strings = ctx.scan(util::utf16_pattern("SkySphereMesh\0")).await;
     let str_addr = ensure_one(strings)?;
     let pattern = Pattern::new(format!(
