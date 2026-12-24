@@ -60,12 +60,57 @@ const CALLS: [&str; 8] = [
 ];
 
 impl_resolver_singleton!(ElfImage, FUObjectHashTablesGet, |ctx| async {
+    if let Ok((get, _)) = resolvers::ensure_one(elf_getters(ctx).await) {
+        return Ok(Self(get));
+    }
     let res = join_all(CALLS.iter().map(|p| ctx.scan(Pattern::new(p).unwrap()))).await;
 
     Ok(Self(resolvers::try_ensure_one(res.iter().flatten().map(
         |a| -> resolvers::Result<_> { Ok(ctx.image().memory.rip4(*a)?) },
     ))?))
 });
+
+/// Functions that construct static tables on the first call, and the tables they return
+/// This is how Get looks up to 4.24, where the constructor is inlined.
+#[cfg(feature = "image-elf")]
+async fn elf_getters(ctx: &resolvers::AsyncContext<'_>) -> BTreeSet<(u64, u64)> {
+    let img = ctx.image();
+    //   mov edi, FUObjectHashTables::~FUObjectHashTables
+    //   mov esi, Singleton
+    //   mov edx, __dso_handle
+    //   call __cxa_atexit
+    let pattern = Pattern::new("bf ?? ?? ?? ?? be | ?? ?? ?? ?? ba ?? ?? ?? ?? e8").unwrap();
+    let find_getter = |address: u64| {
+        let tables = img.memory.u32_le(address).ok()?;
+        let function = img.get_root_function(address).ok()??.range;
+        let bytes = img.memory.range(function.clone()).ok()?;
+        //   mov eax, Singleton
+        let is_returned = bytes
+            .windows(5)
+            .any(|w| w[0] == 0xb8 && w[1..] == tables.to_le_bytes());
+        if !is_returned {
+            return None;
+        }
+        // The constructor starts after the guard was acquired.
+        //   test eax, eax
+        //   je
+        let is_start = |w: &[u8]| matches!(w, [0x85, 0xc0, 0x74, _] | [0x85, 0xc0, 0x0f, 0x84]);
+        bytes[..(address - function.start) as usize]
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| is_start(w))
+            .any(|(offset, _)| {
+                let start = function.start + offset as u64;
+                hash_tables::are_constructed_after(img, start) == Some(tables as u64)
+            })
+            .then_some((function.start, tables as u64))
+    };
+    ctx.scan(pattern)
+        .await
+        .into_iter()
+        .filter_map(find_getter)
+        .collect()
+}
 
 impl_resolver_singleton!(ElfImage, FUObjectHashTablesSingleton, |ctx| async {
     use std::collections::HashMap;
@@ -99,10 +144,12 @@ impl_resolver_singleton!(ElfImage, FUObjectHashTablesSingleton, |ctx| async {
     let tables = statics
         .into_iter()
         .filter(|((_, constructor), calls)| {
-            *calls > 1 && hash_tables::are_constructed_after(img, *constructor)
+            *calls > 1 && hash_tables::are_constructed_after(img, *constructor).is_some()
         })
         .map(|((object, _), _)| object);
-    Ok(Self(resolvers::ensure_one(tables)?))
+    let getters = elf_getters(ctx).await;
+    let returned = getters.into_iter().map(|(_, tables)| tables);
+    Ok(Self(resolvers::ensure_one(tables.chain(returned))?))
 });
 
 impl_resolver!(ElfImage, FUObjectHashTablesUsers, |_ctx| async {
@@ -121,7 +168,7 @@ impl_resolver!(PEImage, FUObjectHashTablesUsers, |ctx| async {
     let spin_counts = ctx.scan(Pattern::new("ba a0 0f 00 00").unwrap()).await;
     let (constructors, mut users): (BTreeSet<_>, BTreeSet<_>) = spin_counts
         .into_iter()
-        .filter(|address| hash_tables::are_constructed_after(img, *address))
+        .filter(|address| hash_tables::are_constructed_after(img, *address).is_some())
         .filter_map(root_function)
         .partition(|f| hash_tables::is_constructor(img, *f));
     let calls = join_all(
@@ -335,13 +382,13 @@ mod hash_tables {
         if (0..0x28).any(|offset| written(offset, 1)) {
             return false;
         }
-        let is_layout = |maps: [u64; 5], map_size: u64| {
+        let is_layout = |maps: [u64; 5], map_size: u64, clears_flags: bool| {
             // Elements, allocation flags and hash of a TMap.
-            // The inline allocations between them stay uninitialized.
+            // The inline allocations between them stay uninitialized, except for the flags in 4.25 on Linux.
             let is_map = |offset: u64| {
                 let flags = offset + map_size - 0x30;
                 written(offset, map_size - 0x40)
-                    && !written(flags - 0x10, 0x10)
+                    && written(flags - 0x10, 0x10) == clears_flags
                     && written(flags, 0x18)
                     && !written(flags + 0x18, 0x8)
                     && written(flags + 0x20, 0xc)
@@ -354,19 +401,19 @@ mod hash_tables {
             maps.into_iter().all(is_map)
                 && (!is_map(end) || is_last_two(end + 0x58) || is_last_two(end + 0x60))
         };
-        is_layout([0x28, 0x78, 0xc8, 0x118, 0x168], 0x50)
+        is_layout([0x28, 0x78, 0xc8, 0x118, 0x168], 0x50, false)
+            || is_layout([0x28, 0x78, 0xc8, 0x118, 0x168], 0x50, true)
             // Three of the maps have a lock count outside of shipping builds.
-            || is_layout([0x28, 0x80, 0xd0, 0x128, 0x180], 0x50)
+            || is_layout([0x28, 0x80, 0xd0, 0x128, 0x180], 0x50, false)
             // Dead Island 2 has a name in front of the element count of each map.
-            || is_layout([0x28, 0x80, 0xd8, 0x130, 0x188], 0x58)
+            || is_layout([0x28, 0x80, 0xd8, 0x130, 0x188], 0x58, false)
     }
 
-    /// Whether the code after `address` constructs something that looks like the tables.
+    /// Finds something that looks like the tables and is constructed by the code after `address`.
+    /// Returns its offset from whatever register or address the code uses.
     /// This is a cheap check that does not follow branches.
-    pub fn are_constructed_after(img: &Image<'_>, address: u64) -> bool {
-        let Ok(bytes) = img.memory.range_from(address..) else {
-            return false;
-        };
+    pub fn are_constructed_after(img: &Image<'_>, address: u64) -> Option<u64> {
+        let bytes = img.memory.range_from(address..).ok()?;
         let mut info = InstructionInfoFactory::new();
         let mut registers = Registers::default();
         let mut writes = Writes::default();
@@ -388,12 +435,17 @@ mod hash_tables {
             registers.step(&inst, &mut info, &mut writes);
         }
         // Each map takes several writes.
-        writes.0.values().filter(|w| w.len() > 20).any(|writes| {
-            let bytes = written_bytes(writes);
-            writes
-                .iter()
-                .any(|(first_map, _)| are_tables(&bytes, first_map.wrapping_sub(0x28)))
-        })
+        writes
+            .0
+            .values()
+            .filter(|w| w.len() > 20)
+            .find_map(|writes| {
+                let bytes = written_bytes(writes);
+                writes
+                    .iter()
+                    .map(|(first_map, _)| first_map.wrapping_sub(0x28))
+                    .find(|start| are_tables(&bytes, *start))
+            })
     }
 
     struct Call {
