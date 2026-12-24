@@ -315,91 +315,34 @@ impl_resolver_singleton!(PEImage, GMallocString, |ctx| async {
     Ok(Self(try_ensure_one(fns)?))
 });
 
+// FMemory::GCreateMalloc() stores the result of FUnixPlatformMemory::BaseAllocator() in GMalloc
 impl_resolver_singleton!(ElfImage, GMallocString, |ctx| async {
-    use futures::try_join;
-    use std::ops::Range;
+    let strings = ctx
+        .scan(util::utf8_pattern(
+            "Refusing to run with the root privileges.\n\0",
+        ))
+        .await;
+    let refs = util::scan_xrefs(ctx, &strings).await;
+    let base_allocator = util::root_functions(ctx, &refs)?;
+    let calls = util::scan_xcalls(ctx, &base_allocator).await;
 
-    //eprintln!("GMalloc String Scan");
-    let string_xref_used_by = |pattern: &'static str| async {
-        let strings = ctx.scan(util::utf8_pattern(pattern)).await;
-        //eprintln!("Found /proc/meminfo @ {:?} ", strings);
-        let refs = util::scan_xrefs(ctx, &strings).await;
-        //eprintln!("Found {} refs", refs.len());
+    let stores = calls.into_iter().map(|call| -> Result<Option<u64>> {
+        let mut store = None;
+        disassemble(ctx.image(), call, |inst| {
+            if !(call..call + 24).contains(&inst.ip()) {
+                return Ok(Control::Break);
+            }
+            if inst.code() == Code::Mov_rm64_r64
+                && inst.is_ip_rel_memory_operand()
+                && inst.op1_register() == Register::RAX
+            {
+                store = Some(inst.ip_rel_memory_address());
+                return Ok(Control::Break);
+            }
+            Ok(Control::Continue)
+        })?;
+        Ok(store)
+    });
 
-        let fns = util::root_functions(ctx, &refs)?;
-        //eprintln!("Found related functions @ {:?}", fns);
-
-        Result::<Vec<_>>::Ok(util::scan_xcalls(ctx, &fns).await)
-    };
-
-    let find_string_pattern1 = || async { string_xref_used_by("/proc/meminfo\0").await };
-
-    let find_string_pattern2 = || async {
-        let fns2 = string_xref_used_by("Refusing to run with the root privileges.\n\0").await?;
-        //eprintln!("Found {} xcall fns2 @ {:?}", fns2.len(), fns2);
-        let fns2 = fns2.iter().map(|&x| x..(x + 24)).collect_vec();
-        // another possible address for FMemory::GCreateMalloc
-        Result::<Vec<Range<_>>>::Ok(fns2)
-    };
-
-    let (fns, fns2) = try_join!(find_string_pattern1(), find_string_pattern2())?;
-
-    let fns = fns
-        .into_iter()
-        .filter(|x| fns2.iter().any(|y| y.contains(x)))
-        .map(|f| -> Result<Option<u64>> {
-            let mut possible_gmalloc = vec![];
-            // eprintln!("disassemble @ {}", f);
-            disassemble(ctx.image(), f, |inst| {
-                let cur = inst.ip();
-                if !(f..f + 20).contains(&cur) {
-                    return Ok(Control::Break);
-                }
-
-                // find mov rdi
-                if inst.code() == Code::Mov_r64_rm64
-                    && inst.memory_base() == Register::RIP
-                    && inst.op0_kind() == OpKind::Register
-                    && inst.op1_kind() == OpKind::Memory
-                {
-                    // eprintln!("Found one possible gmlaaoc @ {:#08X}", inst.ip_rel_memory_address() as usize);
-                    possible_gmalloc.push(inst.ip_rel_memory_address());
-                }
-                Ok(Control::Continue)
-            })?;
-            Ok(
-                (possible_gmalloc.len() == 2 && possible_gmalloc[0] == possible_gmalloc[1])
-                    .then_some(possible_gmalloc[0]),
-            )
-        })
-        .flatten_ok();
-
-    Ok(Self(try_ensure_one(fns)?))
+    Ok(Self(try_ensure_one(stores.flatten_ok())?))
 });
-
-// pattern Linux
-// string -> "MemAvailable:" -> func FUnixPlatformMemory::GetStats() -> FMemory::GCreateMalloc
-/*
-        06b602dc e8  5f  e7       CALL       FUN_06cdea40                                     undefined FUN_06cdea40() <- fn2
-                 17  00
-        06b602e1 48  89  05       MOV        qword ptr [GMalloc ],RAX
-                 10  05  e8
-                 04
-        06b602e8 48  8d  7c       LEA        RDI => local_88 ,[RSP  + 0x10 ]
-                 24  10
-        06b602ed e8  9e  f7       CALL       FUnixPlatformMemory::GetStats                    undefined GetStats() <- fn1
-                 17  00
-        06b602f2 48  8b  3d       MOV        RDI ,qword ptr [GMalloc ]
-                 ff  04  e8
-                 04
-        06b602f9 e8  a2  bf       CALL       FUN_06b1c2a0                                     undefined FUN_06b1c2a0()
-                 fb  ff
-        06b602fe 48  8b  3d       MOV        RDI ,qword ptr [GMalloc ]
-                 f3  04  e8
-                 04
-        06b60305 48  8b  07       MOV        RAX ,qword ptr [RDI ]
-        06b60308 ff  90  88       CALL       qword ptr [RAX  + 0x88 ]
-                 00  00  00
-        06b6030e 84  c0           TEST       AL ,AL
-
-*/

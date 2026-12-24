@@ -174,7 +174,7 @@ impl_resolver_singleton!(PEImage, GUObjectArrayMethods, |ctx| async {
     let mut fns = vec![];
     for f in util::root_functions(ctx, &refs)?.into_iter().unique() {
         // the method can be inlined into its caller or have `this` folded into it
-        if is_array_method(ctx.image(), f)? {
+        if is_array_method(ctx.image(), f, Register::RCX)? {
             fns.push(f);
         }
     }
@@ -187,8 +187,34 @@ impl_resolver_singleton!(PEImage, GUObjectArrayMethods, |ctx| async {
             .flatten_ok(),
     )?))
 });
-impl_resolver_singleton!(ElfImage, GUObjectArrayMethods, |_ctx| async {
-    bail_out!("ElfImage unimplemented");
+impl_resolver_singleton!(ElfImage, GUObjectArrayMethods, |ctx| async {
+    let strings = util::string_pattern(
+        ctx,
+        "Unable to add more objects to disregard for GC pool (Max: %d)\0",
+    )
+    .await;
+    let refs = util::scan_xrefs(ctx, &strings).await;
+    let mut fns = util::root_functions(ctx, &refs)?;
+    // the error can be up to two calls away from the method
+    for _ in 0..2 {
+        let calls = util::scan_xcalls(ctx, &fns).await;
+        fns.extend(util::root_functions(ctx, &calls)?);
+        fns = fns.into_iter().unique().collect();
+    }
+    let mut methods = vec![];
+    for f in fns {
+        if is_array_method(ctx.image(), f, Register::RDI)? {
+            methods.push(f);
+        }
+    }
+    let calls = util::scan_xcalls(ctx, &methods).await;
+
+    Ok(Self(try_ensure_one(
+        calls
+            .into_iter()
+            .map(|call| elf_this_argument(ctx.image(), call))
+            .flatten_ok(),
+    )?))
 });
 
 /// Follows the value of MaxObjectsNotConsideredByGC from the config read in UObjectBaseInit to the array.
@@ -440,12 +466,12 @@ fn is_data(img: &Image<'_>, address: u64) -> Result<bool> {
 }
 
 /// Whether the function at `f` uses `ObjLastNonGCIndex` through its `this` argument.
-fn is_array_method(img: &Image<'_>, f: u64) -> Result<bool> {
+fn is_array_method(img: &Image<'_>, f: u64, this: Register) -> Result<bool> {
     let Some(range) = contiguous_function(img, f)? else {
         return Ok(false);
     };
     let mut values = Values::default();
-    values.registers.insert(Register::RCX, Value::Address(0));
+    values.registers.insert(this, Value::Address(0));
     let mut found = false;
     track_values(img, range, values, |inst, values| {
         // the second offset is used from 5.8 on
@@ -477,6 +503,39 @@ fn this_argument(img: &Image<'_>, call: u64) -> Result<Option<u64>> {
         Ok(Control::Continue)
     })?;
     Ok(match global_address(img, this)? {
+        Some(address) if is_data(img, address)? => Some(address),
+        _ => None,
+    })
+}
+
+/// Address of the global that is loaded into RDI for the call at `call`.
+fn elf_this_argument(img: &Image<'_>, call: u64) -> Result<Option<u64>> {
+    let Some(f) = img.get_root_function(call)? else {
+        return Ok(None);
+    };
+    let data = img.memory.range(f.range.start..call)?;
+    let mut this = None;
+    for inst in Decoder::with_ip(64, data, f.range.start, DecoderOptions::NONE).iter() {
+        match inst.code() {
+            // executables that are not position independent use the address directly
+            Code::Mov_r32_imm32 if inst.op0_register() == Register::EDI => {
+                this = Some(inst.immediate32() as u64);
+            }
+            Code::Lea_r64_m if inst.op0_register() == Register::RDI => {
+                this = inst
+                    .is_ip_rel_memory_operand()
+                    .then(|| inst.ip_rel_memory_address());
+            }
+            _ if inst.flow_control() == FlowControl::Call
+                || (inst.op0_kind() == OpKind::Register
+                    && inst.op0_register().full_register() == Register::RDI) =>
+            {
+                this = None;
+            }
+            _ => {}
+        }
+    }
+    Ok(match this {
         Some(address) if is_data(img, address)? => Some(address),
         _ => None,
     })
