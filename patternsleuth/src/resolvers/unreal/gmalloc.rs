@@ -17,7 +17,153 @@ use crate::{
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct GMalloc(pub u64);
-impl_resolver_singleton!(all, GMalloc, |ctx| async {
+impl_resolver_singleton!(collect, GMalloc);
+
+impl_resolver_singleton!(PEImage, GMalloc, |ctx| async {
+    use crate::{Image, resolvers::ensure_one};
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic};
+    use std::collections::HashMap;
+
+    /// Vtable offsets of FMalloc::Malloc, FMalloc::Realloc and FMalloc::Free.
+    const LAYOUTS: [[u32; 3]; 7] = [
+        [0x18, 0x20, 0x28], // 4.4 to 4.11
+        [0x10, 0x18, 0x20], // 4.2 and 4.12 to 4.24
+        [0x10, 0x20, 0x30], // 4.25 to 5.1
+        [0x20, 0x30, 0x40], // 5.2
+        [0x28, 0x38, 0x48], // 5.3 and up
+        [0x20, 0x28, 0x30], // 4.11 with a function added by the game
+        [0x30, 0x40, 0x50], // 5.5 with a function added by the game
+    ];
+
+    /// Returns the vtable offset of the function that is called on the object in rcx.
+    fn called_function(img: &Image<'_>, address: u64) -> Option<u32> {
+        let code = img.memory.range_from(address..).ok()?;
+        let code = &code[..code.len().min(96)];
+        let mut vtable = None;
+        let mut function = None;
+        let mut branches = vec![];
+
+        for inst in Decoder::with_ip(64, code, address, DecoderOptions::NONE)
+            .iter()
+            .take(16)
+        {
+            let to = inst.op0_register();
+            match inst.code() {
+                Code::Call_rm64 | Code::Jmp_rm64 => {
+                    let target = match inst.op0_kind() {
+                        OpKind::Memory if vtable == Some(inst.memory_base()) => {
+                            return Some(inst.memory_displacement32());
+                        }
+                        // Control flow guard calls the function in rax through a global.
+                        OpKind::Memory if inst.memory_base() == Register::RIP => Register::RAX,
+                        OpKind::Memory => return None,
+                        _ => to,
+                    };
+                    return function
+                        .filter(|(register, _)| *register == target)
+                        .map(|(_, offset)| offset);
+                }
+                Code::Mov_r64_rm64
+                    if vtable.is_none()
+                        && inst.memory_base() == Register::RCX
+                        && inst.memory_displacement32() == 0 =>
+                {
+                    vtable = Some(to);
+                }
+                Code::Mov_r64_rm64 if vtable == Some(inst.memory_base()) => {
+                    function = Some((to, inst.memory_displacement32()));
+                }
+                // Something else is in rcx now.
+                _ if vtable.is_none()
+                    && to.full_register() == Register::RCX
+                    && !matches!(inst.mnemonic(), Mnemonic::Cmp | Mnemonic::Test) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+            match inst.flow_control() {
+                FlowControl::ConditionalBranch => branches.push(inst.near_branch_target()),
+                // The next instruction is only reached if an earlier branch goes there.
+                FlowControl::Return | FlowControl::UnconditionalBranch
+                    if branches.contains(&inst.next_ip()) => {}
+                FlowControl::Call
+                | FlowControl::Return
+                | FlowControl::Interrupt
+                | FlowControl::UnconditionalBranch => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Checks that the functions called through a global are the ones FMemory calls on GMalloc.
+    fn is_malloc(functions: &HashMap<u32, usize>) -> bool {
+        let count = |offset: &u32| functions.get(offset).copied().unwrap_or(0);
+        let total = functions.values().sum::<usize>();
+
+        // The first two functions are the destructor and Exec, which are hardly ever called on GMalloc.
+        // The console manager is called in similar places, but its first two functions are common.
+        [0, 8]
+            .iter()
+            .all(|offset| count(offset) <= 1 + total / 1000)
+            && LAYOUTS.iter().any(|layout| {
+                layout.iter().all(|offset| count(offset) > 0)
+                    && layout.iter().map(count).sum::<usize>() * 4 >= total
+            })
+    }
+
+    let (patterns, swaps, loads) = join!(
+        ctx.resolve(GMallocPatterns::resolver()),
+        // lock cmpxchg [rip + x], r64
+        // FMemory::EnablePurgatoryTests and FMemory::EnablePoisonTests replace GMalloc this way.
+        // The first one exists since 4.12.
+        ctx.scan(Pattern::new("f0 01001?00 0f b1 00???101 | ?? ?? ?? ??").unwrap()),
+        // mov rcx, [rip + x]
+        ctx.scan(Pattern::new("48 8b 0d | ?? ?? ?? ??").unwrap()),
+    );
+
+    let patterns = patterns.map(|r| r.0).ok();
+    let img = ctx.image();
+    let check = |candidates: Vec<u64>| {
+        let mut candidates: HashMap<u64, HashMap<u32, usize>> = candidates
+            .into_iter()
+            .map(|global| (global, Default::default()))
+            .collect();
+        for load in &loads {
+            if let Ok(global) = img.memory.rip4(*load)
+                && let Some(functions) = candidates.get_mut(&global)
+                && let Some(function) = called_function(img, load + 4)
+            {
+                *functions.entry(function).or_default() += 1;
+            }
+        }
+        candidates
+            .into_iter()
+            .filter(|(_, functions)| is_malloc(functions))
+            .map(|(global, _)| global)
+            .collect_vec()
+    };
+
+    let mut found = check(
+        swaps
+            .iter()
+            .filter_map(|swap| img.memory.rip4(*swap).ok())
+            .chain(patterns)
+            .collect(),
+    );
+    if found.is_empty() {
+        let string = ctx.resolve(GMallocString::resolver()).await?.0;
+        found = check(vec![string]);
+        // The game may have changed FMalloc, but then both methods have to agree.
+        if found.is_empty() && patterns == Some(string) {
+            found.push(string);
+        }
+    }
+    Ok(Self(ensure_one(found)?))
+});
+
+impl_resolver_singleton!(ElfImage, GMalloc, |ctx| async {
     //eprintln!("GMalloc Scan Start!");
     let (patterns, strings) = join!(
         ctx.resolve(GMallocPatterns::resolver()),

@@ -117,6 +117,17 @@ fn plausible(ver: &EngineVersion) -> bool {
     }
 }
 
+/// `FixCorruptEngineVersion` in PackageFileSummary.cpp rebuilds a 4.26.0 version in every engine since 4.26.
+/// It first compares the changelist with 12740027.
+fn fixes_corrupt_version(ctx: &AsyncContext<'_>, addr: u64, ver: &EngineVersion) -> bool {
+    *ver == v(4, 26)
+        && ctx
+            .image()
+            .memory
+            .range(addr.saturating_sub(0x80)..addr)
+            .is_ok_and(|code| code.windows(4).any(|w| w == 12740027u32.to_le_bytes()))
+}
+
 async fn scan_version_stores(ctx: &crate::resolvers::AsyncContext<'_>) -> Vec<EngineVersion> {
     use crate::disassemble::disassemble_single;
     use iced_x86::{Code, Instruction, OpKind};
@@ -186,10 +197,11 @@ async fn scan_version_stores(ctx: &crate::resolvers::AsyncContext<'_>) -> Vec<En
             }
 
             let imm = store.immediate32();
-            Some(EngineVersion {
+            let ver = EngineVersion {
                 major: imm as u16,
                 minor: (imm >> 16) as u16,
-            })
+            };
+            (!fixes_corrupt_version(ctx, addr, &ver)).then_some(ver)
         })
         .filter(|ver| plausible(ver) && ver.minor != 0)
         .collect()
@@ -209,13 +221,63 @@ async fn scan_version_pattern_matches(
     res.iter()
         .flatten()
         .filter_map(|a| {
-            Some(EngineVersion {
+            let ver = EngineVersion {
                 major: mem.u16_le(*a).ok()?,
                 minor: mem.u16_le(a + 2).ok()?,
-            })
+            };
+            (!fixes_corrupt_version(ctx, *a, &ver)).then_some(ver)
         })
         // TODO 4.0 can false positive so ignore it. need to harden if this is to work on 4.0 games
         .filter(|ver| plausible(ver) && !(ver.major == 4 && ver.minor == 0))
+        .collect()
+}
+
+/// `FGlobalEngineVersions` holds `Current` and `CompatibleWith` next to each other.
+/// Its constructor stores the same version at offsets 0 and 0x20 of one register.
+/// rbp and r13 are left out because index tables on the stack look the same.
+async fn scan_version_pairs(ctx: &AsyncContext<'_>) -> Vec<EngineVersion> {
+    const WINDOW: u64 = 0x200;
+
+    let patterns = ["C7 010000?? 20 0? 00 ?? 00", "C7 0100011? 20 0? 00 ?? 00"];
+    let res = join_all(patterns.iter().map(|p| ctx.scan(Pattern::new(p).unwrap()))).await;
+
+    let mem = &ctx.image().memory;
+    res.iter()
+        .flatten()
+        .filter_map(|&second| {
+            // REX.B or its absence is part of the register
+            let rex = mem.u8(second - 1).ok()? == 0x41;
+            let rm = mem.u8(second + 1).ok()? & 7;
+            let imm = mem.array::<4>(second + 3).ok()?;
+
+            let code = mem.range(second - WINDOW..second).ok()?;
+            let found = code
+                .windows(7)
+                .any(|w| (w[0] == 0x41) == rex && w[1..3] == [0xc7, rm] && w[3..] == imm);
+            found.then_some(EngineVersion {
+                major: u16::from_le_bytes([imm[0], imm[1]]),
+                minor: u16::from_le_bytes([imm[2], imm[3]]),
+            })
+        })
+        .filter(|ver| plausible(ver) && ver.minor != 0)
+        .collect()
+}
+
+/// `FILEVERSION` in the version resource is the engine version unless the project replaced it with its own.
+async fn scan_version_resource(ctx: &AsyncContext<'_>) -> Vec<EngineVersion> {
+    // dwSignature and dwStrucVersion of VS_FIXEDFILEINFO, followed by dwFileVersionMS
+    let pattern = Pattern::new("BD 04 EF FE 00 00 01 00 | ?? ?? ?? ??").unwrap();
+    let mem = &ctx.image().memory;
+    ctx.scan(pattern)
+        .await
+        .into_iter()
+        .filter_map(|a| {
+            Some(EngineVersion {
+                major: mem.u16_le(a + 2).ok()?,
+                minor: mem.u16_le(a).ok()?,
+            })
+        })
+        .filter(plausible)
         .collect()
 }
 
@@ -280,24 +342,128 @@ fn split_number(s: &str) -> Option<(u16, &str)> {
     Some((s[..end].parse().ok()?, &s[end..]))
 }
 
+/// Linux executables have no version resource, so less is known about them.
+fn is_elf(ctx: &AsyncContext<'_>) -> bool {
+    match ctx.image().image_type {
+        #[cfg(feature = "image-elf")]
+        crate::image::ImageType::ElfImage(_) => true,
+        #[cfg(feature = "image-pe")]
+        crate::image::ImageType::PEImage(_) => false,
+    }
+}
+
+/// Lead at which the marker strings stand on their own, and nothing is accepted against them.
+/// An engine branched off between two releases has markers of both and stays below it.
+const DECISIVE_MARGIN: usize = 20;
+
+/// The version that explains the marker strings best, and its lead over the next best one.
+struct MarkerVersion {
+    /// `None` if it predates the marker table
+    version: Option<&'static EngineVersion>,
+    margin: usize,
+}
+
+impl MarkerVersion {
+    fn new(costs: &[usize]) -> Self {
+        let best = costs.iter().position_min().unwrap();
+        let version = candidates().nth(best).unwrap().version;
+        let runner_up = candidates()
+            .zip(costs)
+            .filter(|(build, _)| build.version != version)
+            .map(|(_, cost)| *cost)
+            .min()
+            .unwrap();
+        Self {
+            version,
+            margin: runner_up - costs[best],
+        }
+    }
+
+    /// Engines newer than the marker table look like its last entry.
+    fn is_newest(&self) -> bool {
+        self.version == VERSIONS.last()
+    }
+
+    fn agrees(&self, ver: &EngineVersion) -> bool {
+        self.margin >= MIN_MARGIN
+            && match self.version {
+                None => ver < &VERSIONS[0],
+                Some(found) => found == ver,
+            }
+    }
+
+    fn contradicts(&self, ver: &EngineVersion) -> bool {
+        self.margin >= MIN_MARGIN
+            && !self.agrees(ver)
+            && !(self.is_newest() && self.version < Some(ver))
+    }
+
+    fn overrules(&self, ver: &EngineVersion) -> bool {
+        self.margin >= DECISIVE_MARGIN && self.contradicts(ver)
+    }
+}
+
 impl_resolver!(all, EngineVersion, |ctx| async {
-    let (version_string, stores, patterns, branch_name) = futures::join!(
+    let (version_string, pairs, stores, patterns, branch_name, resource, costs) = futures::join!(
         scan_engine_version_string(ctx),
+        scan_version_pairs(ctx),
         scan_version_stores(ctx),
         scan_version_pattern_matches(ctx),
         scan_branch_name(ctx),
+        scan_version_resource(ctx),
+        fingerprint(ctx),
     );
+    let markers = costs.ok().map(|costs| MarkerVersion::new(&costs));
+    let agrees = |ver: &EngineVersion| markers.as_ref().is_some_and(|m| m.agrees(ver));
+    let contradicts = |ver: &EngineVersion| markers.as_ref().is_some_and(|m| m.contradicts(ver));
+    let overruled = |ver: &EngineVersion| markers.as_ref().is_some_and(|m| m.overrules(ver));
 
+    // the version constant, confirmed by a source outside of the code
+    let constants = [version_string, pairs, stores]
+        .into_iter()
+        .filter_map(|found| ensure_one(found).ok())
+        .collect_vec();
     let patterns = ensure_one(patterns);
-    for candidates in [version_string, stores] {
-        if let Ok(version) = ensure_one(candidates) {
-            return Ok(version);
+    for ver in constants.iter().chain(&patterns) {
+        let labelled = resource.contains(ver) || branch_name.contains(ver);
+        if agrees(ver) || (labelled && !overruled(ver)) {
+            return Ok(ver.clone());
         }
     }
-    if patterns.is_ok() {
-        return patterns;
+    if !constants.is_empty() {
+        let ver = ensure_one(constants)?;
+        if contradicts(&ver) && !is_elf(ctx) {
+            bail_out!(format!(
+                "the code says {ver}, but the marker strings disagree"
+            ));
+        }
+        return Ok(ver);
     }
-    ensure_one(branch_name).or(patterns)
+
+    // nothing may be there to confirm the patterns on Linux
+    if is_elf(ctx) {
+        return patterns.or_else(|err| ensure_one(branch_name).map_err(|_| err));
+    }
+
+    // The constant can be out of reach in protected executables.
+    // A project can put its own version in the resource, and branch names can be outdated, so neither counts alone.
+    for ver in resource.iter().chain(&branch_name) {
+        let labelled_twice = resource.contains(ver) && branch_name.contains(ver);
+        if agrees(ver) || (labelled_twice && !overruled(ver)) {
+            return Ok(ver.clone());
+        }
+    }
+    if let Some(markers) = &markers
+        && let Some(ver) = markers.version
+        && markers.margin >= DECISIVE_MARGIN
+        && !markers.is_newest()
+        && patterns.is_err()
+        && resource.is_empty()
+        && branch_name.is_empty()
+    {
+        return Ok(ver.clone());
+    }
+    bail_out!("expected at least one value that two sources agree on");
 });
 
 /// currently seems to be 4.22+

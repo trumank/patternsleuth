@@ -2,9 +2,15 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 
-use futures::future::join_all;
+use futures::future::{join, join_all};
+use iced_x86::{FlowControl, Mnemonic, OpKind, Register};
+use patternsleuth_scanner::Pattern;
 
-use crate::resolvers::{bail_out, ensure_one, impl_resolver_singleton, unreal::util};
+use crate::{
+    Image, MemoryTrait,
+    disassemble::{Control, disassemble},
+    resolvers::{AsyncContext, bail_out, ensure_one, impl_resolver_singleton, unreal::util},
+};
 
 #[derive(Debug, PartialEq)]
 #[cfg_attr(
@@ -70,19 +76,229 @@ pub struct UGameEngineTick(pub u64);
 impl_resolver_singleton!(collect, UGameEngineTick);
 
 impl_resolver_singleton!(PEImage, UGameEngineTick, |ctx| async {
+    let img = ctx.image();
     let strings = ["causeevent=\0", "CAUSEEVENT \0"];
-    let strings: Vec<_> = join_all(strings.map(|s| ctx.scan(util::utf16_pattern(s))))
-        .await
-        .into_iter()
-        .flatten()
+    let (refs, vtables) = join(
+        async {
+            let strings: Vec<_> = join_all(strings.map(|s| ctx.scan(util::utf16_pattern(s))))
+                .await
+                .into_iter()
+                .flatten()
+                .collect();
+            util::scan_xrefs(ctx, &strings).await
+        },
+        game_engine_vtables(ctx),
+    )
+    .await;
+    let entries: HashSet<u64> = vtables.into_iter().flatten().collect();
+
+    // Some games removed the strings.
+    // Tick is the only function in the vtable that ticks a world.
+    if refs.is_empty() {
+        let fns = entries.into_iter().filter(|f| ticks_world(img, *f));
+        return Ok(UGameEngineTick(ensure_one(fns)?));
+    }
+
+    let mut fns = HashSet::new();
+    for r in refs {
+        match img.get_root_function(r) {
+            Ok(Some(f)) => fns.extend([f.range.start]),
+            // Packers can hide the exception directory.
+            // The closest vtable entry before the reference is used if its code leads there.
+            _ => fns.extend(
+                entries
+                    .iter()
+                    .copied()
+                    .filter(|f| *f <= r)
+                    .max()
+                    .filter(|f| leads_to(img, *f, r)),
+            ),
+        }
+    }
+
+    // Games can have a copy of the function in their own engine class.
+    let engine_fns: Vec<_> = fns.intersection(&entries).copied().collect();
+    if !engine_fns.is_empty() {
+        return Ok(UGameEngineTick(ensure_one(engine_fns)?));
+    }
+
+    // Tick is virtual so something has to point to it.
+    let pointers = join_all(
+        fns.into_iter()
+            .map(|f| ctx.scan_tagged(f, Pattern::from_bytes(f.to_le_bytes().to_vec()).unwrap())),
+    )
+    .await;
+    let mut fns: Vec<_> = pointers
+        .iter()
+        .filter(|(_, _, pointers)| !pointers.is_empty())
+        .map(|(f, _, _)| *f)
         .collect();
-
-    let refs = util::scan_xrefs(ctx, &strings).await;
-
-    let fns = util::root_functions(ctx, &refs)?;
-
+    // Some protectors relocate the vtables themselves, so the pointers can still be wrong.
+    if fns.is_empty() {
+        fns = pointers.iter().map(|(f, _, _)| *f).collect();
+    }
     Ok(UGameEngineTick(ensure_one(fns)?))
 });
+
+fn is_code(img: &Image<'_>, address: u64) -> bool {
+    img.memory
+        .get_section_containing(address)
+        .is_ok_and(|s| s.kind() == object::SectionKind::Text)
+}
+
+/// Returns the targets of every `lea r64, [rip+disp32]` and of every direct call
+/// in the first `limit` instructions of `f`.
+fn lea_and_call_targets(img: &Image<'_>, f: u64, limit: usize) -> (Vec<u64>, Vec<u64>) {
+    let mut leas = vec![];
+    let mut calls = vec![];
+    let mut count = 0;
+    // Bad code only ends the search early.
+    let _ = disassemble(img, f, |inst| {
+        count += 1;
+        if count > limit {
+            return Ok(Control::Exit);
+        }
+        if inst.mnemonic() == Mnemonic::Lea && inst.memory_base() == Register::RIP {
+            leas.push(inst.memory_displacement64());
+        }
+        if inst.flow_control() == FlowControl::Call {
+            calls.push(inst.near_branch_target());
+        }
+        Ok(Control::Continue)
+    });
+    (leas, calls)
+}
+
+/// Returns the entries of the vtables that the UGameEngine constructor writes.
+/// The constructor is found through the registration of the class.
+/// Vtables of base classes can be in the result too.
+async fn game_engine_vtables(ctx: &AsyncContext<'_>) -> Vec<Vec<u64>> {
+    let img = ctx.image();
+
+    // The registration uses the class name without the U.
+    // Depending on the version it points to its own string or to the second character of "UGameEngine".
+    // Unoptimized code points to the first character and adds 2 to it.
+    let is_char = |address| {
+        img.memory
+            .u16_le(address)
+            .is_ok_and(|c| (0x20..0x7f).contains(&c))
+    };
+    let mut names = vec![];
+    for name in ctx.scan(util::utf16_pattern("GameEngine\0")).await {
+        if img.memory.u16_le(name - 2) == Ok(b'U' as u16) {
+            names.extend([name, name - 2]);
+        } else if !is_char(name - 2) || !is_char(name - 4) {
+            // Names that end in GameEngine are skipped.
+            names.push(name);
+        }
+    }
+
+    // Collect the function pointers that are passed along with the name.
+    let mut fns = vec![];
+    for r in util::scan_xrefs(ctx, &names).await {
+        let mut range = r - 0x90..r + 0x180;
+        if let Ok(Some(f)) = img.get_function(r) {
+            range = range.start.max(f.range.start)..range.end.min(f.range.end);
+        }
+        let Ok(code) = img.memory.range(range.clone()) else {
+            continue;
+        };
+        for (address, inst) in range.zip(code.windows(7)) {
+            if matches!(inst, [0x48 | 0x4c, 0x8d, modrm, ..] if modrm & 0xc7 == 0x05) {
+                fns.extend(img.memory.rip4(address + 3));
+            }
+        }
+        // Up to 4.10 the constructor is used in a function template instead.
+        if let Some(body) = lea_and_call_targets(img, r, 20).1.first() {
+            fns.extend(lea_and_call_targets(img, *body, 150).0);
+        }
+    }
+    fns.retain(|f| is_code(img, *f));
+
+    // The registered function is small and calls the constructor.
+    let mut seen = HashSet::new();
+    let mut leas = HashSet::new();
+    for f in fns {
+        if seen.insert(f) {
+            let (l, calls) = lea_and_call_targets(img, f, 40);
+            leas.extend(l);
+            for f in calls {
+                if seen.insert(f) {
+                    leas.extend(lea_and_call_targets(img, f, 600).0);
+                }
+            }
+        }
+    }
+
+    // Some protectors move functions and leave a jump to them behind.
+    let follow_jump = |f| match img.memory.u8(f) {
+        Ok(0xe9) => img.memory.rip4(f + 1).unwrap_or(f),
+        _ => f,
+    };
+
+    leas.into_iter()
+        .filter(|t| !is_code(img, *t))
+        .map(|t| {
+            (0..128)
+                .map_while(|i| img.memory.ptr(t + i * 8).ok().filter(|f| is_code(img, *f)))
+                .map(follow_jump)
+                .collect::<Vec<_>>()
+        })
+        .filter(|t| t.len() >= 48)
+        .collect()
+}
+
+/// Whether `f` contains the call `World->Tick(LEVELTICK_All, DeltaSeconds)`.
+fn ticks_world(img: &Image<'_>, f: u64) -> bool {
+    let mut tick_type = false;
+    let mut delta_seconds = false;
+    let mut found = false;
+    let _ = disassemble(img, f, |inst| {
+        if Some(f) != img.get_root_function(inst.ip())?.map(|f| f.range.start) {
+            return Ok(Control::Break);
+        }
+        match inst.flow_control() {
+            FlowControl::Next => match inst.mnemonic() {
+                Mnemonic::Mov if inst.op0_register() == Register::EDX => {
+                    tick_type = inst.op1_kind() == OpKind::Immediate32 && inst.immediate32() == 2;
+                }
+                Mnemonic::Movaps if inst.op0_register() == Register::XMM2 => {
+                    delta_seconds = inst.op1_kind() == OpKind::Register;
+                }
+                _ => {}
+            },
+            flow => {
+                if flow == FlowControl::Call && tick_type && delta_seconds {
+                    found = true;
+                    return Ok(Control::Exit);
+                }
+                tick_type = false;
+                delta_seconds = false;
+            }
+        }
+        Ok(Control::Continue)
+    });
+    found
+}
+
+/// Whether the code at `f` can reach `address` without leaving the function.
+fn leads_to(img: &Image<'_>, f: u64, address: u64) -> bool {
+    let mut found = false;
+    let _ = disassemble(img, f, |inst| {
+        if inst.ip() == address {
+            found = true;
+            return Ok(Control::Exit);
+        }
+        Ok(match inst.flow_control() {
+            _ if !(f..f + 0x4000).contains(&inst.ip()) => Control::Break,
+            FlowControl::IndirectBranch | FlowControl::Interrupt | FlowControl::Exception => {
+                Control::Break
+            }
+            _ => Control::Continue,
+        })
+    });
+    found
+}
 
 // on linux we use u16"causeevent="
 impl_resolver_singleton!(ElfImage, UGameEngineTick, |ctx| async {
