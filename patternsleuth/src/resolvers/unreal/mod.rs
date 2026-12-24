@@ -426,21 +426,24 @@ impl_resolver_singleton!(all, ConsoleManagerSingleton, |ctx| async {
         "r.VSync",
         "r.MobileHDR",
     ];
-    let strings =
-        join_all(names.map(|name| ctx.scan(util::utf16_pattern(&format!("{name}\0"))))).await;
-
-    let refs = join_all(
-        strings
-            .into_iter()
-            .flatten()
-            .map(|addr| ctx.scan(Pattern::new(format!("48 8d 15 X0x{addr:x}")).unwrap())),
-    )
-    .await;
+    let names = names.map(|name| format!("{name}\0"));
+    let strings = util::tchar_strings(ctx, names.iter().map(String::as_str)).await;
 
     let img = ctx.image();
+    let refs = if util::is_elf(img) {
+        util::scan_xrefs(ctx, &strings).await
+    } else {
+        join_all(
+            strings
+                .into_iter()
+                .map(|addr| ctx.scan(Pattern::new(format!("48 8d 15 X0x{addr:x}")).unwrap())),
+        )
+        .await
+        .concat()
+    };
+
     let fns = refs
         .into_iter()
-        .flatten()
         .flat_map(|name_ref| find_console_manager_get(img, name_ref))
         .unique()
         .filter(|(singleton, setup)| is_setup_singleton(img, *setup, *singleton).unwrap_or(false))
