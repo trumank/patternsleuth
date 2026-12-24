@@ -68,7 +68,7 @@ impl_resolver_singleton!(ElfImage, FUObjectHashTablesGet, |ctx| async {
 });
 
 impl_resolver_singleton!(ElfImage, FUObjectHashTablesSingleton, |ctx| async {
-    use std::collections::HashSet;
+    use std::collections::HashMap;
 
     // The first call to Get constructs the static and registers its destructor.
     //   mov edi, Singleton
@@ -78,7 +78,7 @@ impl_resolver_singleton!(ElfImage, FUObjectHashTablesSingleton, |ctx| async {
     //   mov edx, __dso_handle
     //   call __cxa_atexit
     let img = ctx.image();
-    let mut statics = HashSet::new();
+    let mut statics = HashMap::<_, usize>::new();
     for address in ctx
         .scan(
             Pattern::new(
@@ -90,13 +90,18 @@ impl_resolver_singleton!(ElfImage, FUObjectHashTablesSingleton, |ctx| async {
     {
         let object = img.memory.u32_le(address - 5)?;
         if object == img.memory.u32_le(address + 10)? {
-            statics.insert((object as u64, img.memory.rip4(address)?));
+            *statics
+                .entry((object as u64, img.memory.rip4(address)?))
+                .or_default() += 1;
         }
     }
+    // Get is inlined, so several functions construct the tables.
     let tables = statics
         .into_iter()
-        .filter(|(_, constructor)| hash_tables::are_constructed_after(img, *constructor))
-        .map(|(object, _)| object);
+        .filter(|((_, constructor), calls)| {
+            *calls > 1 && hash_tables::are_constructed_after(img, *constructor)
+        })
+        .map(|((object, _), _)| object);
     Ok(Self(resolvers::ensure_one(tables)?))
 });
 
