@@ -52,6 +52,35 @@ pub mod util {
     pub fn utf16_pattern(string: &str) -> Pattern {
         Pattern::from_bytes(utf16(string)).unwrap()
     }
+    pub fn utf32_pattern(string: &str) -> Pattern {
+        let data = string.chars().flat_map(|c| u32::from(c).to_le_bytes());
+        Pattern::from_bytes(data.collect()).unwrap()
+    }
+    pub fn is_elf(img: &Image<'_>) -> bool {
+        match img.image_type {
+            #[cfg(feature = "image-elf")]
+            crate::image::ImageType::ElfImage(_) => true,
+            #[cfg(feature = "image-pe")]
+            crate::image::ImageType::PEImage(_) => false,
+        }
+    }
+    /// Finds strings of `TCHAR`, which has 4 bytes on Linux up to 4.20 and 2 bytes everywhere else.
+    pub async fn tchar_strings(
+        ctx: &AsyncContext<'_>,
+        strings: impl IntoIterator<Item = &str>,
+    ) -> Vec<u64> {
+        let is_elf = is_elf(ctx.image());
+        join_all(strings.into_iter().flat_map(|s| {
+            [
+                Some(ctx.scan(utf16_pattern(s))),
+                is_elf.then(|| ctx.scan(utf32_pattern(s))),
+            ]
+            .into_iter()
+            .flatten()
+        }))
+        .await
+        .concat()
+    }
     pub async fn string_pattern(ctx: &AsyncContext<'_>, string: &str) -> Vec<u64> {
         join_all([utf16_pattern(string), utf8_pattern(string)].map(|p| ctx.scan(p)))
             .await
@@ -250,6 +279,138 @@ pub mod util {
     }
 }
 
+/// Finds inlined `IConsoleManager::Get()` calls whose result is used with the string loaded at `name_ref`.
+/// Returns the address of `IConsoleManager::Singleton` and the function that is called if it is null.
+/// With checks enabled this can also be the function that reports a failed check.
+fn find_console_manager_get(img: &Image<'_>, name_ref: u64) -> Vec<(u64, u64)> {
+    use crate::MemoryTrait;
+    use iced_x86::{Code, Decoder, DecoderOptions, Register, RflagsBits};
+
+    let decode = |address: u64| {
+        let data = img.memory.range_from(address..).ok()?;
+        Some(Decoder::with_ip(64, data, address, DecoderOptions::NONE))
+    };
+
+    let match_get = |start: u64| {
+        let mut decoder = decode(start)?;
+        let first = decoder.decode();
+        if first.memory_base() != Register::RIP {
+            return None;
+        }
+        let singleton = first.ip_rel_memory_address();
+        let (register, mut compared) = match first.code() {
+            Code::Mov_r64_rm64 => (first.op0_register(), false),
+            Code::Mov_rm64_r64 => (first.op1_register(), false),
+            Code::Cmp_rm64_imm8 if first.immediate8() == 0 => (Register::None, true),
+            _ => return None,
+        };
+
+        // Find the branch that depends on the null check.
+        let mut name_loaded = false;
+        let mut branch = None;
+        for inst in decoder.iter().take(12) {
+            name_loaded |= inst.ip() == name_ref;
+            match inst.flow_control() {
+                FlowControl::Next => {
+                    if inst.code() == Code::Test_rm64_r64
+                        && inst.op0_register() == register
+                        && inst.op1_register() == register
+                    {
+                        compared = true;
+                    } else if inst.rflags_modified() & RflagsBits::ZF != 0 {
+                        compared = false;
+                    }
+                }
+                FlowControl::ConditionalBranch if compared => {
+                    branch = match inst.code() {
+                        Code::Jne_rel8_64 | Code::Jne_rel32_64 => {
+                            Some((inst.next_ip(), inst.near_branch_target()))
+                        }
+                        Code::Je_rel8_64 | Code::Je_rel32_64 => {
+                            Some((inst.near_branch_target(), inst.next_ip()))
+                        }
+                        _ => None,
+                    };
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        let (null, not_null) = branch?;
+
+        // If it is null there has to be a call, and then the singleton is read again.
+        let mut setup = None;
+        let mut reloaded = false;
+        let mut decoder = decode(null)?;
+        for _ in 0..8 {
+            let inst = decoder.decode();
+            match inst.flow_control() {
+                FlowControl::Next => {
+                    if setup.is_some()
+                        && inst.memory_base() == Register::RIP
+                        && inst.ip_rel_memory_address() == singleton
+                    {
+                        reloaded = true;
+                        break;
+                    }
+                }
+                FlowControl::UnconditionalBranch => decoder = decode(inst.near_branch_target())?,
+                FlowControl::Call if setup.is_none() => setup = Some(inst.near_branch_target()),
+                _ => break,
+            }
+        }
+        if !reloaded {
+            return None;
+        }
+
+        // If it is not null then the next call has to get the name.
+        let mut decoder = decode(not_null)?;
+        for _ in 0..24 {
+            let inst = decoder.decode();
+            name_loaded |= inst.ip() == name_ref;
+            match inst.flow_control() {
+                FlowControl::Next => {}
+                FlowControl::UnconditionalBranch => decoder = decode(inst.near_branch_target())?,
+                FlowControl::Call | FlowControl::IndirectCall if name_loaded => {
+                    return Some((singleton, setup?));
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+
+    (name_ref.saturating_sub(0x100)..name_ref)
+        .filter_map(match_get)
+        .collect()
+}
+
+/// Checks that `function` reads `singleton` and stores a pointer in it.
+fn is_setup_singleton(img: &Image<'_>, function: u64, singleton: u64) -> Result<bool> {
+    use iced_x86::{Code, Register};
+
+    let mut read = false;
+    let mut written = false;
+    let mut count = 0;
+    disassemble(img, function, |inst| {
+        if inst.memory_base() == Register::RIP && inst.ip_rel_memory_address() == singleton {
+            match inst.code() {
+                Code::Mov_rm64_r64 => written = true,
+                Code::Mov_r64_rm64 | Code::Cmp_rm64_imm8 | Code::Cmp_rm64_r64 => read = true,
+                _ => {}
+            }
+        }
+        count += 1;
+        Ok(if count < 1000 && !(read && written) {
+            Control::Continue
+        } else {
+            Control::Exit
+        })
+    })?;
+    Ok(read && written)
+}
+
+/// static void IConsoleManager::SetupSingleton()
 #[derive(Debug, PartialEq)]
 #[cfg_attr(
     feature = "serde-resolvers",
@@ -257,43 +418,36 @@ pub mod util {
 )]
 pub struct ConsoleManagerSingleton(pub u64);
 impl_resolver_singleton!(all, ConsoleManagerSingleton, |ctx| async {
-    let strings = join_all([
-        ctx.scan(
-            Pattern::from_bytes(
-                "r.DumpingMovie"
-                    .encode_utf16()
-                    .flat_map(u16::to_le_bytes)
-                    .collect(),
-            )
-            .unwrap(),
-        ),
-        ctx.scan(
-            Pattern::from_bytes(
-                "vr.pixeldensity"
-                    .encode_utf16()
-                    .flat_map(u16::to_le_bytes)
-                    .collect(),
-            )
-            .unwrap(),
-        ),
-    ])
-    .await;
+    // Console variables that the engine registers or looks up with `IConsoleManager::Get()`.
+    // The code that uses them calls SetupSingleton if there is no console manager yet.
+    let names = [
+        "r.DumpingMovie",
+        "r.FullScreenMode",
+        "r.VSync",
+        "r.MobileHDR",
+    ];
+    let names = names.map(|name| format!("{name}\0"));
+    let strings = util::tchar_strings(ctx, names.iter().map(String::as_str)).await;
 
-    let refs = join_all(
-        strings
-            .into_iter()
-            .flatten()
-            .map(|addr| ctx.scan(Pattern::new(format!("48 8d 15 X0x{addr:x}")).unwrap())),
-    )
-    .await;
+    let img = ctx.image();
+    let refs = if util::is_elf(img) {
+        util::scan_xrefs(ctx, &strings).await
+    } else {
+        join_all(
+            strings
+                .into_iter()
+                .map(|addr| ctx.scan(Pattern::new(format!("48 8d 15 X0x{addr:x}")).unwrap())),
+        )
+        .await
+        .concat()
+    };
 
     let fns = refs
         .into_iter()
-        .flatten()
-        .map(|r| -> Result<_> { Ok(ctx.image().get_root_function(r)?.map(|f| f.range.start)) })
-        .collect::<Result<Vec<_>>>()? // TODO avoid this collect?
-        .into_iter()
-        .flatten();
+        .flat_map(|name_ref| find_console_manager_get(img, name_ref))
+        .unique()
+        .filter(|(singleton, setup)| is_setup_singleton(img, *setup, *singleton).unwrap_or(false))
+        .map(|(_, setup)| setup);
 
     Ok(ConsoleManagerSingleton(ensure_one(fns)?))
 });

@@ -22,6 +22,22 @@ impl PatternSimple {
     pub fn iter(&self) -> std::iter::Zip<std::slice::Iter<'_, u8>, std::slice::Iter<'_, u8>> {
         self.sig.iter().zip(&self.mask)
     }
+    /// Signature and mask of the two bytes at `offset`
+    fn pair(&self, offset: usize) -> (u16, u16) {
+        let pair = |v: &[u8]| u16::from_le_bytes([v[offset], *v.get(offset + 1).unwrap_or(&0)]);
+        (pair(&self.sig), pair(&self.mask))
+    }
+    /// Every pair of bytes that can be at `offset`
+    fn pairs(&self, offset: usize) -> impl Iterator<Item = u16> {
+        let (sig, mask) = self.pair(offset);
+        let mut free = Some(0u16);
+        std::iter::from_fn(move || {
+            let bits = free?;
+            // counts up in the bits that are not in the mask
+            free = Some((bits | mask).wrapping_add(1) & !mask).filter(|b| *b != 0);
+            Some(sig | bits)
+        })
+    }
 }
 
 fn fmt_byte(f: &mut std::fmt::Formatter<'_>, sig: u8, mask: u8) -> std::fmt::Result {
@@ -292,130 +308,182 @@ impl std::fmt::Debug for Pattern {
 #[derive(Debug, Clone, Copy, Hash, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Xref(pub usize);
 
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fmt::Display,
-};
+use std::{collections::BTreeMap, fmt::Display};
 
-#[derive(Debug, Eq, PartialEq)]
-struct PatternPair<'p> {
+/// Place in a pattern where the scan looks for it
+#[derive(Clone, Copy)]
+struct Anchor<'p> {
+    pattern_index: usize,
     pattern: &'p Pattern,
-    partial: PatternSimple,
     offset: usize,
 }
-impl PatternPair<'_> {
+impl Anchor<'_> {
     #[inline(always)]
     fn add_match(
         &self,
         data: &[u8],
         base_address: usize,
-        offset: usize,
-        pattern_index: usize,
+        index: usize,
         matches: &mut Vec<(usize, usize)>,
     ) {
-        if self.partial.is_match(data, offset)
-            && offset >= self.offset
-            && self
-                .pattern
-                .is_match(data, base_address, offset - self.offset)
+        if let Some(start) = index.checked_sub(self.offset)
+            && self.pattern.is_match(data, base_address, start)
         {
             matches.push((
-                pattern_index,
-                self.pattern
-                    .compute_result(data, base_address, offset - self.offset),
+                self.pattern_index,
+                self.pattern.compute_result(data, base_address, start),
             ));
         }
     }
 }
 
-fn group_patterns<'p>(patterns: &[&'p Pattern]) -> Vec<PatternPair<'p>> {
-    let mut pattern_pairs: Vec<Option<PatternPair>> = patterns.iter().map(|_| None).collect();
+/// Patterns that have an xref at the same place, by the address it refers to
+struct XrefGroup<'p> {
+    anchor_offset: usize,
+    xref_offset: usize,
+    targets: BTreeMap<usize, Vec<Anchor<'p>>>,
+}
 
-    // common first bytes that should be avoided if possible
-    let bans = [0x00, 0x24, 0x48, 0xff];
-
-    #[derive(Debug, Default, Eq, PartialEq)]
-    struct ByteSelector {
-        is_banned: bool,
-        position_score: usize,
-        pattern_indexes: BTreeSet<usize>,
-    }
-    impl std::cmp::PartialOrd for ByteSelector {
-        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-    impl std::cmp::Ord for ByteSelector {
-        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-            self.is_banned
-                .cmp(&other.is_banned)
-                .reverse()
-                .then(self.pattern_indexes.len().cmp(&other.pattern_indexes.len()))
-                .then(self.position_score.cmp(&other.position_score).reverse())
-        }
-    }
-
-    let mut patterns: Vec<Option<&Pattern>> = patterns.iter().map(|p| Some(*p)).collect();
-    while patterns.iter().any(Option::is_some) {
-        let mut counts: BTreeMap<u8, ByteSelector> = Default::default();
-        for (pi, p) in patterns
+/// Patterns that accept the same two bytes at their anchor
+#[derive(Default)]
+struct Bucket<'p> {
+    anchors: Vec<Anchor<'p>>,
+    xref_groups: Vec<XrefGroup<'p>>,
+}
+impl<'p> Bucket<'p> {
+    fn insert(&mut self, anchor: Anchor<'p>) {
+        let Some((xref_offset, xref)) = anchor.pattern.xrefs.first() else {
+            self.anchors.push(anchor);
+            return;
+        };
+        let group = self
+            .xref_groups
             .iter()
-            .enumerate()
-            .filter_map(|(i, p)| p.map(|p| (i, &p.simple)))
-        {
-            let unique = p
-                .iter()
-                .enumerate()
-                .filter_map(|(i, (sig, mask))| (*mask == 0xff).then_some((*sig, i)))
-                .rev()
-                .collect::<HashMap<u8, usize>>();
-            for (u, i) in unique {
-                let counts = counts.entry(u).or_insert_with(|| ByteSelector {
-                    is_banned: bans.contains(&u),
-                    ..Default::default()
+            .position(|g| g.anchor_offset == anchor.offset && g.xref_offset == *xref_offset)
+            .unwrap_or_else(|| {
+                self.xref_groups.push(XrefGroup {
+                    anchor_offset: anchor.offset,
+                    xref_offset: *xref_offset,
+                    targets: Default::default(),
                 });
-                // TODO potentially score by distance from end instead of distance from start
-                counts.position_score += i;
-                counts.pattern_indexes.insert(pi);
-            }
+                self.xref_groups.len() - 1
+            });
+        self.xref_groups[group]
+            .targets
+            .entry(xref.0)
+            .or_default()
+            .push(anchor);
+    }
+    #[inline(always)]
+    fn add_matches(
+        &self,
+        data: &[u8],
+        base_address: usize,
+        index: usize,
+        matches: &mut Vec<(usize, usize)>,
+    ) {
+        for anchor in &self.anchors {
+            anchor.add_match(data, base_address, index, matches);
         }
-        let (
-            max_key,
-            ByteSelector {
-                pattern_indexes, ..
-            },
-        ) = counts.iter().max_by_key(|a| a.1).unwrap();
-        for (i, p) in patterns.iter().enumerate() {
-            if let Some(p) = p
-                && pattern_indexes.contains(&i)
+        for group in &self.xref_groups {
+            let Some(start) = index.checked_sub(group.anchor_offset) else {
+                continue;
+            };
+            let xref = start + group.xref_offset;
+            let target = (base_address + xref + 4).checked_add_signed(i32::from_le_bytes(
+                data[xref..xref + 4].try_into().unwrap(),
+            ) as isize);
+            for anchor in target
+                .and_then(|t| group.targets.get(&t))
+                .into_iter()
+                .flatten()
             {
-                let pos = p
-                    .simple
-                    .iter()
-                    .enumerate()
-                    .find_map(|(i, (sig, mask))| (sig == max_key && *mask == 0xff).then_some(i))
-                    .unwrap();
-
-                pattern_pairs[i] = Some(PatternPair {
-                    pattern: p,
-                    partial: PatternSimple {
-                        sig: p.simple.sig[pos..].to_vec(),
-                        mask: p.simple.mask[pos..].to_vec(),
-                    },
-                    offset: pos,
-                });
+                anchor.add_match(data, base_address, index, matches);
             }
-        }
-
-        for take in pattern_indexes {
-            patterns[*take].take();
         }
     }
-    pattern_pairs.into_iter().flatten().collect()
+}
+
+/// Finds the patterns that can match at any two bytes
+struct PairTable<'p> {
+    /// Index into `buckets` for each pair, where 0 is an empty bucket
+    bucket_indexes: Vec<u32>,
+    buckets: Vec<Bucket<'p>>,
+    anchors: Vec<Anchor<'p>>,
+}
+impl<'p> PairTable<'p> {
+    fn new(patterns: &[&'p Pattern], data: &[u8]) -> Self {
+        let pair_counts = count_pairs(data);
+        let mut table = Self {
+            bucket_indexes: vec![0; 1 << 16],
+            buckets: vec![Default::default()],
+            anchors: vec![],
+        };
+        for (pattern_index, pattern) in patterns.iter().enumerate() {
+            let anchor = Anchor {
+                pattern_index,
+                pattern,
+                offset: rarest_offset(&pattern.simple, &pair_counts),
+            };
+            for pair in pattern.simple.pairs(anchor.offset) {
+                let index = &mut table.bucket_indexes[pair as usize];
+                if *index == 0 {
+                    *index = table.buckets.len() as u32;
+                    table.buckets.push(Default::default());
+                }
+                table.buckets[*index as usize].insert(anchor);
+            }
+            table.anchors.push(anchor);
+        }
+        table
+    }
+    /// Every byte that a pair with patterns can start with
+    fn first_bytes(&self) -> Vec<u8> {
+        (0..=u8::MAX)
+            .filter(|first| {
+                let pairs = self.bucket_indexes.iter().skip(*first as usize);
+                pairs.step_by(1 << 8).any(|index| *index != 0)
+            })
+            .collect()
+    }
+    #[inline(always)]
+    fn bucket(&self, pair: [u8; 2]) -> Option<&Bucket<'p>> {
+        let index = self.bucket_indexes[u16::from_le_bytes(pair) as usize];
+        (index != 0).then(|| &self.buckets[index as usize])
+    }
+}
+
+/// Counts how often each pair of bytes occurs in a sample of the data.
+fn count_pairs(data: &[u8]) -> Vec<u32> {
+    const BLOCKS: usize = 256;
+    const BLOCK_SIZE: usize = 4096;
+
+    let mut counts = vec![0; 1 << 16];
+    for block in data.chunks((data.len() / BLOCKS).max(BLOCK_SIZE)) {
+        for pair in block[..block.len().min(BLOCK_SIZE)].windows(2) {
+            counts[u16::from_le_bytes([pair[0], pair[1]]) as usize] += 1;
+        }
+    }
+    counts
+}
+
+/// Offset of the two bytes in the pattern that occur the least in the data
+fn rarest_offset(pattern: &PatternSimple, pair_counts: &[u32]) -> usize {
+    let rarest = |known_bits: u32| {
+        (0..pattern.len())
+            .filter(|i| pattern.pair(*i).1.count_ones() >= known_bits)
+            .min_by_key(|i| -> u64 {
+                let pairs = pattern.pairs(*i);
+                pairs.map(|p| pair_counts[p as usize] as u64).sum()
+            })
+    };
+    rarest(16).or_else(|| rarest(8)).unwrap_or(0)
 }
 
 pub fn scan_pattern(patterns: &[&Pattern], base_address: usize, data: &[u8]) -> Vec<Vec<usize>> {
     use rayon::prelude::*;
+
+    const CHUNK_SIZE: usize = 1 << 20;
 
     let mut result_bins = patterns.iter().map(|_| vec![]).collect::<Vec<_>>();
 
@@ -423,95 +491,50 @@ pub fn scan_pattern(patterns: &[&Pattern], base_address: usize, data: &[u8]) -> 
         return result_bins;
     }
 
-    const WIDE1: usize = 2;
-    const WIDE2: usize = 4;
-
-    let pattern_pairs = group_patterns(patterns);
-
-    let mut all_bins = HashSet::new();
-    let mut short_bins: HashMap<u8, Vec<_>> = Default::default();
-    let mut wide1_bins: HashMap<[u8; WIDE1], Vec<_>> = Default::default();
-    let mut wide2_bins: HashMap<[u8; WIDE2], Vec<_>> = Default::default();
-    for (pi, pair) in pattern_pairs.iter().enumerate() {
-        let p = &pair.partial;
-
-        all_bins.insert(p.sig[0]);
-        if p.mask.iter().take(WIDE2).filter(|m| **m == 0xff).count() == WIDE2 {
-            let mut buf = [0; WIDE2];
-            buf.copy_from_slice(&p.sig[0..WIDE2]);
-            wide2_bins.entry(buf).or_default().push((pi, pair));
-        } else if p.mask.iter().take(WIDE1).filter(|m| **m == 0xff).count() == WIDE1 {
-            let mut buf = [0; WIDE1];
-            buf.copy_from_slice(&p.sig[0..WIDE1]);
-            wide1_bins.entry(buf).or_default().push((pi, pair));
-        } else {
-            short_bins.entry(p.sig[0]).or_default().push((pi, pair));
-        }
-    }
-    let all_bins = Vec::from_iter(all_bins);
+    let table = PairTable::new(patterns, data);
+    let first_bytes = table.first_bytes();
 
     let max = patterns.iter().map(|p| p.simple.len()).max().unwrap();
 
     // cut middle short such that even the longest pattern doesn't have to bounds check
-    let middle = &data[0..data.len().saturating_sub(max)];
-
-    let mut matches = vec![];
+    let middle = data.len().saturating_sub(max);
 
     // middle
-    let chunk_size = (middle.len()
-        / std::thread::available_parallelism().unwrap_or(std::num::NonZeroUsize::new(1).unwrap()))
-    .max(1);
-    let chunks: Vec<_> = middle.chunks(chunk_size).enumerate().collect();
-    matches.append(
-        &mut chunks
-            .par_iter()
-            .map(|(index, chunk)| {
-                let mut matches = vec![];
-                let offset = index * chunk_size;
+    let mut matches: Vec<_> = (0..middle.div_ceil(CHUNK_SIZE))
+        .into_par_iter()
+        .map(|chunk| {
+            let mut matches = vec![];
+            let start = chunk * CHUNK_SIZE;
+            let end = (start + CHUNK_SIZE).min(middle);
+            let chunk = &data[start..end];
 
-                for first in &all_bins {
-                    for i in memchr::memchr_iter(*first, chunk) {
-                        let j = offset + i;
-                        if let Some(patterns) = short_bins.get(first) {
-                            for (pi, p) in patterns.iter() {
-                                p.add_match(data, base_address, j, *pi, &mut matches)
-                            }
-                        }
-                        if !wide2_bins.is_empty() {
-                            let mut buf = [0; WIDE2];
-                            buf.copy_from_slice(&data[j..j + WIDE2]);
-                            if let Some(patterns) = wide2_bins.get(&buf) {
-                                for (pi, p) in patterns.iter() {
-                                    p.add_match(data, base_address, j, *pi, &mut matches)
-                                }
-                            }
-                        }
-                        if !wide1_bins.is_empty() {
-                            let mut buf = [0; WIDE1];
-                            buf.copy_from_slice(&data[j..j + WIDE1]);
-                            if let Some(patterns) = wide1_bins.get(&buf) {
-                                for (pi, p) in patterns.iter() {
-                                    p.add_match(data, base_address, j, *pi, &mut matches)
-                                }
-                            }
-                        }
+            let mut check = |i, pair| {
+                if let Some(bucket) = table.bucket(pair) {
+                    bucket.add_matches(data, base_address, start + i, &mut matches);
+                }
+            };
+            let check_at = |i| check(i, [data[start + i], data[start + i + 1]]);
+            match first_bytes[..] {
+                // searching for a few bytes is faster than looking up every pair
+                [a] => memchr::memchr_iter(a, chunk).for_each(check_at),
+                [a, b] => memchr::memchr2_iter(a, b, chunk).for_each(check_at),
+                [a, b, c] => memchr::memchr3_iter(a, b, c, chunk).for_each(check_at),
+                _ => {
+                    for (i, pair) in data[start..=end].windows(2).enumerate() {
+                        check(i, [pair[0], pair[1]]);
                     }
                 }
-                matches
-            })
-            .flatten()
-            .collect(),
-    );
+            }
+            matches
+        })
+        .flatten()
+        .collect();
 
     // suffix
-    let start = middle.len();
-    for (pi, p) in pattern_pairs.iter().enumerate() {
-        for i in (start.saturating_sub(p.offset))
-            ..start + (data.len() - middle.len()).saturating_sub(p.pattern.simple.len() - 1)
-        {
-            if p.pattern.is_match(data, base_address, i) {
-                matches.push((pi, base_address + i));
-            }
+    for anchor in &table.anchors {
+        let end = (data.len() + 1).saturating_sub(anchor.pattern.simple.len());
+        for start in middle.saturating_sub(anchor.offset)..end {
+            anchor.add_match(data, base_address, start + anchor.offset, &mut matches);
         }
     }
 
@@ -749,99 +772,6 @@ mod test {
             Pattern::new("20 [ ?? ]")
                 .unwrap()
                 .captures(b"\x10\x20\x30\x99\x24", 100, 1)
-        );
-    }
-
-    #[test]
-    fn test_group_patterns() {
-        // simple
-        assert_eq!(
-            group_patterns(&[
-                &Pattern::new("12 34").unwrap(),
-                &Pattern::new("34 56").unwrap(),
-            ]),
-            vec![
-                PatternPair {
-                    pattern: &Pattern::new("12 34").unwrap(),
-                    partial: Pattern::new("34").unwrap().simple,
-                    offset: 1,
-                },
-                PatternPair {
-                    pattern: &Pattern::new("34 56").unwrap(),
-                    partial: Pattern::new("34 56").unwrap().simple,
-                    offset: 0,
-                },
-            ]
-        );
-
-        // duplicate bytes
-        assert_eq!(
-            group_patterns(&[
-                &Pattern::new("12 12 12 34").unwrap(),
-                &Pattern::new("34 56 12").unwrap(),
-            ]),
-            vec![
-                PatternPair {
-                    pattern: &Pattern::new("12 12 12 34").unwrap(),
-                    partial: Pattern::new("12 12 12 34").unwrap().simple,
-                    offset: 0,
-                },
-                PatternPair {
-                    pattern: &Pattern::new("34 56 12").unwrap(),
-                    partial: Pattern::new("12").unwrap().simple,
-                    offset: 2,
-                },
-            ]
-        );
-
-        // multiple possible groupings (use first)
-        assert_eq!(
-            group_patterns(&[
-                &Pattern::new("12 34 56").unwrap(),
-                &Pattern::new("34 56").unwrap(),
-            ]),
-            vec![
-                PatternPair {
-                    pattern: &Pattern::new("12 34 56").unwrap(),
-                    partial: Pattern::new("34 56").unwrap().simple,
-                    offset: 1,
-                },
-                PatternPair {
-                    pattern: &Pattern::new("34 56").unwrap(),
-                    partial: Pattern::new("34 56").unwrap().simple,
-                    offset: 0,
-                },
-            ]
-        );
-
-        // test bans
-        assert_eq!(
-            group_patterns(&[
-                &Pattern::new("12 00").unwrap(),
-                &Pattern::new("00 56").unwrap(),
-            ]),
-            vec![
-                PatternPair {
-                    pattern: &Pattern::new("12 00").unwrap(),
-                    partial: Pattern::new("12 00").unwrap().simple,
-                    offset: 0,
-                },
-                PatternPair {
-                    pattern: &Pattern::new("00 56").unwrap(),
-                    partial: Pattern::new("56").unwrap().simple,
-                    offset: 1,
-                },
-            ]
-        );
-
-        // test bans
-        assert_eq!(
-            group_patterns(&[&Pattern::new("00").unwrap(),]),
-            vec![PatternPair {
-                pattern: &Pattern::new("00").unwrap(),
-                partial: Pattern::new("00").unwrap().simple,
-                offset: 0,
-            },]
         );
     }
 
